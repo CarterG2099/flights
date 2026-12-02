@@ -13,8 +13,17 @@ export const SOUTHWEST = 'WN';
  */
 export const BUDDY_BUFFER_MIN = 180;
 
-/** In the second pass, only this many of the cheapest routes get the ±days treatment. */
+/** In the second pass, only this many of the cheapest routes get every date checked. */
 export const REFINE_TOP_ROUTES = 5;
+
+/** The first pass tries at most this many date pairs on each route... */
+export const MAX_SAMPLES = 3;
+
+/** ...and fewer when that would cost more than this many lookups. */
+export const PHASE1_BUDGET = 1500;
+
+/** The second pass checks at most this many date pairs on each chosen route, spread across the dates. */
+export const MAX_PAIRS_PER_ROUTE = 30;
 
 /** A fetched fare is reused by any search for this long. */
 export const FRESH_MS = 6 * 60 * 60 * 1000;

@@ -1,5 +1,5 @@
 import { picker } from './picker.js';
-import { day, duration, esc, eta, money, needsHomeScreen, searchBody, standbyLines, vapidKeyBytes } from './ui.js';
+import { addDays, DAYS, day, duration, esc, eta, money, needsHomeScreen, searchBody, standbyLines, upcomingMonths, vapidKeyBytes, whenText } from './ui.js';
 
 const app = document.getElementById('app');
 let me = null;
@@ -85,11 +85,10 @@ async function renderList() {
     ${searches
       .map((s) => {
         const p = s.params;
-        const when = p.tripType === 'rt' ? `${day(p.departDate)}, ${p.nights} nights` : `${day(p.departDate)}, one way`;
         return `<a class="card" href="#/search/${s.id}" style="display:block;text-decoration:none;color:inherit">
           <div class="row"><span class="route">${esc(p.name)}</span>
             <span>${s.status === 'running' ? '<span class="muted">Searching…</span>' : s.bestPerPerson ? `<strong>${money(s.bestPerPerson)}</strong> <span class="muted small">/ person</span>` : '<span class="muted">No matches</span>'}</span></div>
-          <div class="muted small">${when}${p.flexDays ? ` ±${p.flexDays}` : ''} · ${esc(s.owner.split('@')[0])}
+          <div class="muted small">${esc(whenText(p))} · ${esc(s.owner.split('@')[0])}
             ${p.watch ? '<span class="tag watch">Watching</span>' : ''}${p.buddyPass ? '<span class="tag buddy">Buddy pass</span>' : ''}</div>
         </a>`;
       })
@@ -98,9 +97,36 @@ async function renderList() {
 
 // ---------- new search ----------
 
+/** Leave or return: exact date ± days, a date range, or whole months, optionally only on some weekdays. */
+function whenSide(side, title, tomorrow, months) {
+  const flex = [0, 1, 2, 3].map((n) => `<option value="${n}">${n ? `± ${n} day${n === 1 ? '' : 's'}` : 'Exact date'}</option>`).join('');
+  return `<div class="when-side" id="${side}-side">
+    <div class="row"><strong>${title}</strong>
+      <div class="seg" role="radiogroup" aria-label="${title} dates">
+        <label><input type="radio" name="${side}Mode" value="exact" checked><span>Date</span></label>
+        <label><input type="radio" name="${side}Mode" value="range"><span>Range</span></label>
+        <label><input type="radio" name="${side}Mode" value="months"><span>Months</span></label>
+      </div></div>
+    <div class="grid" data-mode="exact">
+      <div class="field"><label>Date</label><input type="date" name="${side}Date" min="${tomorrow}"></div>
+      <div class="field"><label>Flexible by</label><select name="${side}Flex">${flex}</select></div>
+    </div>
+    <div class="grid" data-mode="range" hidden>
+      <div class="field"><label>Earliest</label><input type="date" name="${side}Start" min="${tomorrow}"></div>
+      <div class="field"><label>Latest</label><input type="date" name="${side}End" min="${tomorrow}"></div>
+    </div>
+    <div class="checks" data-mode="months" hidden>
+      ${months.map((m) => `<label class="chip"><input type="checkbox" name="${side}Months" value="${m.value}"> ${esc(m.label)}</label>`).join('')}
+    </div>
+    <div class="field"><label>Only on <span class="hint">optional, any day if none</span></label>
+      <div class="checks days">${DAYS.map((d, i) => `<label class="chip"><input type="checkbox" name="${side}Days" value="${i}"> ${d}</label>`).join('')}</div></div>
+  </div>`;
+}
+
 async function renderForm() {
   const data = await placesData();
   const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+  const months = upcomingMonths(new Date().toISOString().slice(0, 10));
   app.innerHTML = `
     <h1>New search</h1>
     <form id="f">
@@ -117,12 +143,12 @@ async function renderForm() {
       </fieldset>
 
       <fieldset><legend>When</legend>
-        <div class="grid">
-          <div class="field"><label>Leave</label><input type="date" name="departDate" min="${tomorrow}" required></div>
-          <div class="field"><label>Flexible by</label><select name="flexDays">
-            <option value="0">Exact date</option><option value="1">± 1 day</option><option value="2">± 2 days</option><option value="3">± 3 days</option></select></div>
-          <div class="field"><label>Trip</label><select name="tripType"><option value="rt">Round trip</option><option value="ow">One way</option></select></div>
-          <div class="field" id="nights-field"><label>Nights</label><input type="number" name="nights" value="7" min="1" max="60"></div>
+        <div class="field"><label>Trip</label><select name="tripType"><option value="rt">Round trip</option><option value="ow">One way</option></select></div>
+        ${whenSide('leave', 'Leave', tomorrow, months)}
+        ${whenSide('ret', 'Return', tomorrow, months)}
+        <div class="grid" id="nights-field">
+          <div class="field"><label>Fewest nights <span class="hint">optional</span></label><input type="number" name="minNights" min="1" max="365" placeholder="Any"></div>
+          <div class="field"><label>Most nights <span class="hint">optional</span></label><input type="number" name="maxNights" min="1" max="365" placeholder="Any"></div>
         </div>
       </fieldset>
 
@@ -168,8 +194,10 @@ async function renderForm() {
 
   const values = () => {
     const fd = new FormData(form);
+    const multi = Object.fromEntries(['leaveMonths', 'leaveDays', 'retMonths', 'retDays'].map((k) => [k, fd.getAll(k)]));
     return searchBody({
       ...Object.fromEntries(fd),
+      ...multi,
       origins: from.value,
       destinations: to.value,
       home: home.value,
@@ -180,6 +208,10 @@ async function renderForm() {
   };
   const sync = () => {
     const v = values();
+    for (const [side, rule] of [['leave', v.leave], ['ret', v.ret ?? v.leave]]) {
+      for (const el of document.querySelectorAll(`#${side}-side [data-mode]`)) el.hidden = el.dataset.mode !== rule.mode;
+    }
+    document.getElementById('ret-side').hidden = v.tripType === 'ow';
     document.getElementById('nights-field').hidden = v.tripType === 'ow';
     document.getElementById('buddy-fields').hidden = !v.buddyPass;
     document.getElementById('target-field').hidden = !v.watch;
@@ -189,19 +221,35 @@ async function renderForm() {
     clearTimeout(timer);
     timer = setTimeout(async () => {
       const el = document.getElementById('estimate');
+      // The form may be gone by now: submitted, or navigated away from.
+      if (!el || !form.isConnected) return;
       try {
-        const { lookups } = await api('/api/estimate', { method: 'POST', body: JSON.stringify(values()) });
-        el.textContent = `${lookups} lookup${lookups === 1 ? '' : 's'} to start, ${eta(lookups)}.`;
+        const e = await api('/api/estimate', { method: 'POST', body: JSON.stringify(values()) });
+        if (!form.isConnected) return;
+        const parts = [];
+        if (e.pairs > 1) parts.push(`${e.pairs} leave/return date combinations.`);
+        parts.push(`${e.lookups} lookup${e.lookups === 1 ? '' : 's'} to start${e.samples > 1 ? ` (${e.samples} sample dates per route)` : ''}.`);
+        if (e.refine > e.samples) {
+          parts.push(`Then the cheapest routes try ${e.refine === e.pairs ? 'every combination' : `${e.refine} combinations spread across your dates`}.`);
+        }
+        parts.push(`All in, ${eta(e.lookups + e.later)}.`);
+        el.textContent = parts.join(' ');
         document.getElementById('error').textContent = '';
       } catch (e) {
+        if (!form.isConnected) return;
         el.textContent = '';
-        if (form.departDate.value) document.getElementById('error').textContent = e.message;
+        const l = values().leave;
+        if (l.date || l.start || l.months?.length) document.getElementById('error').textContent = e.message;
       }
     }, 400);
   };
   form.addEventListener('input', () => {
     sync();
     estimate();
+  });
+  // A leave date with no return yet gets a week-long trip to start from.
+  form.leaveDate.addEventListener('change', () => {
+    if (form.leaveDate.value && !form.retDate.value) form.retDate.value = addDays(form.leaveDate.value, 7);
   });
   sync();
   form.addEventListener('submit', async (e) => {
@@ -257,8 +305,7 @@ async function renderSearch(id) {
     <div class="row"><h1>${esc(p.name)}</h1>
       <span>${s.owner === me.email ? `<button class="secondary" id="rerun" ${running ? 'disabled' : ''}>Search again</button>
         <button class="danger" id="delete">Delete</button>` : ''}</span></div>
-    <p class="muted small">${p.travelers} traveler${p.travelers === 1 ? '' : 's'} · leaving ${day(p.departDate)}${p.flexDays ? ` ±${p.flexDays} days` : ''}
-      ${p.tripType === 'rt' ? ` · ${p.nights} nights` : ' · one way'}
+    <p class="muted small">${p.travelers} traveler${p.travelers === 1 ? '' : 's'} · ${esc(whenText(p))}
       ${s.lastRunAt ? ` · checked ${new Date(s.lastRunAt).toLocaleString()}` : ''}
       ${p.watch ? '<span class="tag watch">Watching</span>' : ''}</p>
     ${running ? `<div class="card"><div class="row"><strong>${s.phase === 1 ? 'Checking every route' : 'Trying nearby dates and Southwest schedules'}</strong>

@@ -32,10 +32,16 @@ describe('searchBody', () => {
     name: '  Spring  ',
     origins: ['SLC', 'state:US-ID', 'continent:EU'],
     destinations: ['anywhere'],
-    departDate: '2027-04-10',
-    flexDays: '2',
     tripType: 'rt',
-    nights: '7',
+    leaveMode: 'exact',
+    leaveDate: '2027-04-10',
+    leaveFlex: '2',
+    leaveDays: ['6'],
+    retMode: 'months',
+    retMonths: ['2027-04'],
+    retDays: [],
+    minNights: '',
+    maxNights: '9',
     maxStops: '',
     maxHours: '18',
     travelers: '2',
@@ -51,10 +57,11 @@ describe('searchBody', () => {
       name: 'Spring',
       origins: ['SLC', 'state:US-ID', 'continent:EU'],
       destinations: ['anywhere'],
-      departDate: '2027-04-10',
-      flexDays: 2,
       tripType: 'rt',
-      nights: 7,
+      leave: { mode: 'exact', date: '2027-04-10', flex: 2, weekdays: [6] },
+      ret: { mode: 'months', months: ['2027-04'], weekdays: [] },
+      minNights: null,
+      maxNights: 9,
       maxStops: null,
       maxHours: 18,
       travelers: 2,
@@ -66,9 +73,9 @@ describe('searchBody', () => {
     });
   });
 
-  it('sends no nights for one way and keeps the target only on a watch', () => {
+  it('sends no return or nights for one way, and keeps the target only on a watch', () => {
     const b = ui.searchBody({ ...form, tripType: 'ow', watch: true });
-    expect(b.nights).toBeNull();
+    expect([b.ret, b.minNights, b.maxNights]).toEqual([null, null, null]);
     expect(b.targetPrice).toBe(500);
   });
 
@@ -85,6 +92,61 @@ describe('searchBody', () => {
 
   it('keeps "nonstop only" as 0 rather than treating it as empty', () => {
     expect(ui.searchBody({ ...form, maxStops: '0' }).maxStops).toBe(0);
+  });
+});
+
+describe('dates on the form', () => {
+  it('reads each mode of one side, and sends a blank date as null', () => {
+    expect(ui.dateRule({ retMode: 'range', retStart: '2027-03-01', retEnd: '', retDays: ['0', '6'] }, 'ret')).toEqual({
+      mode: 'range', start: '2027-03-01', end: null, weekdays: [0, 6],
+    });
+    expect(ui.dateRule({ leaveMode: 'months', leaveMonths: ['2027-03', '2027-04'] }, 'leave')).toEqual({
+      mode: 'months', months: ['2027-03', '2027-04'], weekdays: [],
+    });
+    expect(ui.dateRule({}, 'leave')).toEqual({ mode: 'exact', date: null, flex: 0, weekdays: [] });
+  });
+
+  it('offers this month and the next twelve, across the new year', () => {
+    const m = ui.upcomingMonths('2026-12-02');
+    expect(m).toHaveLength(13);
+    expect(m[0]).toEqual({ value: '2026-12', label: 'Dec ’26' });
+    expect(m[1]).toEqual({ value: '2027-01', label: 'Jan ’27' });
+    expect(m[12]!.value).toBe('2027-12');
+  });
+
+  it('adds days for the return-date prefill', () => {
+    expect(ui.addDays('2027-12-28', 7)).toBe('2028-01-04');
+  });
+});
+
+describe('whenText', () => {
+  const base = { tripType: 'rt', minNights: null, maxNights: null };
+
+  it('describes exact dates with their ± days', () => {
+    expect(ui.whenText({ ...base, leave: { mode: 'exact', date: '2027-04-10', flex: 2, weekdays: [] }, ret: { mode: 'exact', date: '2027-04-20', flex: 0, weekdays: [] } }))
+      .toBe('Leave Sat, Apr 10 ±2 · back Tue, Apr 20');
+  });
+
+  it('describes weekend trips across months', () => {
+    const p = {
+      ...base,
+      leave: { mode: 'months', months: ['2027-03', '2027-04'], weekdays: [5, 6] },
+      ret: { mode: 'months', months: ['2027-03', '2027-04'], weekdays: [0] },
+      minNights: 1,
+      maxNights: 2,
+    };
+    expect(ui.whenText(p)).toBe('Leave Mar ’27, Apr ’27, Fri or Sat only · back Mar ’27, Apr ’27, Sun only · 1–2 nights');
+  });
+
+  it('describes ranges, one way, and every kind of nights limit', () => {
+    const range = { mode: 'range', start: '2027-06-01', end: '2027-07-31', weekdays: [1, 3, 5] };
+    expect(ui.whenText({ ...base, tripType: 'ow', leave: range, ret: null })).toBe('Leave Jun 1 – Jul 31, Mon, Wed, or Fri only · one way');
+    const rt = { ...base, leave: range, ret: { ...range, weekdays: [] } };
+    expect(ui.whenText({ ...rt, minNights: 7, maxNights: 7 })).toMatch(/ · 7 nights$/);
+    expect(ui.whenText({ ...rt, minNights: 1, maxNights: 1 })).toMatch(/ · 1 night$/);
+    expect(ui.whenText({ ...rt, minNights: 5 })).toMatch(/ · 5\+ nights$/);
+    expect(ui.whenText({ ...rt, maxNights: 9 })).toMatch(/ · up to 9 nights$/);
+    expect(ui.whenText(rt)).toBe('Leave Jun 1 – Jul 31, Mon, Wed, or Fri only · back Jun 1 – Jul 31');
   });
 });
 

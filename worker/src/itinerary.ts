@@ -1,6 +1,7 @@
 import { BUDDY_BUFFER_MIN, MAX_RESULTS } from './config';
 import { legDuration, minutesBetween, passes, stopsOf } from './fares';
-import { activeHubs, addDays, lookupKey, southwestLookup } from './plan';
+import { addDays } from './dates';
+import { activeHubs, lookupKey, southwestLookup } from './plan';
 import type { BuddyLeg, FareOption, Itinerary, Lookup, SearchParams } from './types';
 
 /**

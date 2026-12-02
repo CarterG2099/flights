@@ -63,7 +63,7 @@ export default {
     if (path === '/api/estimate' && req.method === 'POST') {
       const parsed = parseSearch(await body(req), isoDay(now));
       if (!parsed.ok) return err(400, parsed.error);
-      return json({ lookups: estimate(parsed.params, isoDay(now)) });
+      return json(estimate(parsed.params, isoDay(now)));
     }
 
     if (path === '/api/searches' && req.method === 'GET') {

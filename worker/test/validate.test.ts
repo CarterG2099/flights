@@ -1,10 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_HUBS } from '../src/config';
 import { DATA } from '../src/places';
-import { parseSearch } from '../src/validate';
+import { estimate, parseSearch } from '../src/validate';
+import { exact } from './fixtures';
 
 const TODAY = '2027-01-01';
-const ok = { origins: ['slc'], destinations: ['man'], departDate: '2027-04-10', nights: 10 };
+const ok = { origins: ['slc'], destinations: ['man'], leave: { mode: 'exact', date: '2027-04-10' }, ret: { mode: 'exact', date: '2027-04-20' } };
+const range = (start: string, end: string) => ({ mode: 'range', start, end });
 
 function error(body: object): string {
   const r = parseSearch(body, TODAY);
@@ -23,7 +25,10 @@ describe('parseSearch', () => {
       home: 'SLC',
       hubs: DEFAULT_HUBS,
       tripType: 'rt',
-      flexDays: 0,
+      leave: exact('2027-04-10'),
+      ret: exact('2027-04-20'),
+      minNights: null,
+      maxNights: null,
       travelers: 1,
       buddyPass: false,
       maxStops: null,
@@ -43,11 +48,25 @@ describe('parseSearch', () => {
     [{ ...ok, origins: [] }, 'Add at least one airport to fly from'],
     [{ ...ok, destinations: [] }, 'Add a destination airport or place'],
     [{ ...ok, hubs: ['state:US-CO'] }, 'state:US-CO is not a 3-letter airport code'],
-    [{ ...ok, departDate: '2026-12-31' }, 'Departure date is in the past'],
-    [{ ...ok, departDate: 'soon' }, 'Pick a departure date'],
-    [{ ...ok, flexDays: 4 }, '± days must be 0 to 3'],
-    [{ ...ok, nights: 0 }, 'Nights must be 1 to 60'],
-    [{ ...ok, nights: undefined }, 'Nights must be 1 to 60'],
+    [{ ...ok, leave: undefined }, 'Pick when to leave'],
+    [{ ...ok, leave: { mode: 'someday' } }, 'Pick when to leave'],
+    [{ ...ok, ret: undefined }, 'Pick when to return'],
+    [{ ...ok, leave: { mode: 'exact', date: '2026-12-31' } }, 'The leave dates are all in the past'],
+    [{ ...ok, leave: { mode: 'exact', date: 'soon' } }, 'Pick a leave date'],
+    [{ ...ok, leave: { mode: 'exact', date: '2027-02-30' } }, 'Pick a leave date'],
+    [{ ...ok, leave: { mode: 'exact', date: '2027-04-10', flex: 4 } }, '± days must be 0 to 3'],
+    [{ ...ok, leave: { mode: 'exact', date: '2027-04-10', weekdays: [7] } }, 'Pick leave days of the week from Sunday to Saturday'],
+    [{ ...ok, leave: { mode: 'exact', date: '2027-04-10', weekdays: [1] } }, 'No leave dates fall on those days of the week'],
+    [{ ...ok, ret: { mode: 'range', start: '2027-04-20' } }, 'Pick the first and last return dates'],
+    [{ ...ok, ret: range('2027-05-01', '2027-04-20') }, 'The last return date is before the first'],
+    [{ ...ok, leave: range('2027-01-02', '2028-01-04') }, 'Keep the leave dates within a year'],
+    [{ ...ok, leave: { mode: 'months', months: [] } }, 'Pick at least one leave month'],
+    [{ ...ok, leave: { mode: 'months', months: ['2027-13'] } }, 'Pick at least one leave month'],
+    [{ ...ok, leave: { mode: 'months', months: Array.from({ length: 14 }, (_, i) => `20${27 + Math.floor(i / 12)}-${String((i % 12) + 1).padStart(2, '0')}`) } }, 'Pick at most 13 leave months'],
+    [{ ...ok, minNights: 0 }, 'Nights must be 1 to 365'],
+    [{ ...ok, minNights: 9, maxNights: 3 }, 'Fewest nights is more than most nights'],
+    [{ ...ok, ret: { mode: 'exact', date: '2027-04-01' } }, 'No return date comes after a leave date with those nights. Check the dates.'],
+    [{ ...ok, minNights: 20 }, 'No return date comes after a leave date with those nights. Check the dates.'],
     [{ ...ok, maxStops: 3 }, 'Max stops must be 0, 1, or 2'],
     [{ ...ok, travelers: 10 }, 'Travelers must be 1 to 9'],
     [{ ...ok, targetPrice: 1.5 }, 'Target price must be a whole dollar amount'],
@@ -55,8 +74,30 @@ describe('parseSearch', () => {
     expect(error(body)).toBe(message);
   });
 
-  it('does not need nights for one-way', () => {
-    expect(parseSearch({ ...ok, tripType: 'ow', nights: undefined }, TODAY).ok).toBe(true);
+  it('ignores the return and nights for one way', () => {
+    const r = parseSearch({ ...ok, tripType: 'ow', ret: 'whatever', minNights: 'x' }, TODAY);
+    expect(r.ok && [r.params.ret, r.params.minNights, r.params.maxNights]).toEqual([null, null, null]);
+  });
+
+  it('takes a weekend-trips search, with weekdays tidied', () => {
+    const r = parseSearch(
+      { ...ok, leave: { mode: 'months', months: ['2027-04', '2027-03', '2027-03'], weekdays: [6, 5, 6] }, ret: { mode: 'months', months: ['2027-03', '2027-04'], weekdays: [0] }, maxNights: 2 },
+      TODAY,
+    );
+    if (!r.ok) throw new Error(r.error);
+    expect(r.params.leave).toEqual({ mode: 'months', months: ['2027-03', '2027-04'], weekdays: [5, 6] });
+    expect(r.params.maxNights).toBe(2);
+  });
+
+  it('accepts dates that are partly past, since the past ones are just skipped', () => {
+    expect(parseSearch({ ...ok, leave: { mode: 'exact', date: '2027-01-01', flex: 3 } }, TODAY).ok).toBe(true);
+  });
+
+  it('estimates the samples, the refine pass, and the date combinations', () => {
+    const r = parseSearch({ ...ok, leave: { mode: 'exact', date: '2027-04-10', flex: 2 }, ret: { mode: 'exact', date: '2027-04-20', flex: 2 } }, TODAY);
+    if (!r.ok) throw new Error(r.error);
+    // One route (buddy pass off), 25 pairs: 3 sampled, all 25 refined, so 22 more.
+    expect(estimate(r.params, TODAY)).toEqual({ lookups: 3, pairs: 25, samples: 3, refine: 25, later: 22 });
   });
 
   it('expands places into airports and keeps what was picked', () => {

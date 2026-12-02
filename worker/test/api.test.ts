@@ -43,7 +43,7 @@ async function call(path: string, init: RequestInit & { as?: string; token?: str
 
 const CARTER = 'carter@example.com';
 const MOM = 'mom@example.com';
-const search = { origins: ['SLC'], destinations: ['MAN'], departDate: '2099-04-10', nights: 10 };
+const search = { origins: ['SLC'], destinations: ['MAN'], leave: { mode: 'exact', date: '2099-04-10' }, ret: { mode: 'exact', date: '2099-04-20' } };
 
 describe('family login', () => {
   it('refuses requests without an Access token', async () => {
@@ -87,7 +87,7 @@ describe('searches', () => {
 
   it('estimates how many lookups a search needs', async () => {
     const res = await call('/api/estimate', { method: 'POST', as: CARTER, body: JSON.stringify({ ...search, destinations: ['anywhere'] }) });
-    expect(await res.json()).toEqual({ lookups: 73 });
+    expect(await res.json()).toEqual({ lookups: 73, pairs: 1, samples: 1, refine: 1, later: 0 });
   });
 
   it('creates, lists, shows, and lets only the owner delete', async () => {

@@ -100,7 +100,7 @@ export async function advance(db: D1Database, id: string, now: number): Promise<
     const p = JSON.parse(s.params) as SearchParams;
     const { lookups, results } = await loadResults(db, id);
     if (s.phase === 1) {
-      const next = phase2(p, results, isoDay(now));
+      const next = phase2(p, lookups, results, isoDay(now));
       if (next.length) {
         await db.prepare('UPDATE searches SET phase = 2 WHERE id = ?').bind(id).run();
         await planLookups(db, id, next, 2, now);

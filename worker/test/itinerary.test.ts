@@ -5,8 +5,8 @@ import type { FareOption, Lookup } from '../src/types';
 import { nonstop, opt, params, seg, southwest } from './fixtures';
 
 const p = params();
-const slcMan = cashLookup(p, 'SLC', 'MAN', '2027-04-10');
-const denMan = cashLookup(p, 'DEN', 'MAN', '2027-04-10');
+const slcMan = cashLookup(p, 'SLC', 'MAN', { depart: '2027-04-10', ret: '2027-04-20' });
+const denMan = cashLookup(p, 'DEN', 'MAN', { depart: '2027-04-10', ret: '2027-04-20' });
 const outSame = southwestLookup('SLC', 'DEN', '2027-04-10');
 const outBefore = southwestLookup('SLC', 'DEN', '2027-04-09');
 const backSame = southwestLookup('DEN', 'SLC', '2027-04-20');
@@ -68,7 +68,7 @@ describe('buildItineraries', () => {
 
   it('needs no return standby on a one-way trip', () => {
     const ow = params({ tripType: 'ow' });
-    const l = cashLookup(ow, 'DEN', 'MAN', '2027-04-10');
+    const l = cashLookup(ow, 'DEN', 'MAN', { depart: '2027-04-10', ret: null });
     const [t] = build(
       [[l, [delta]], [outSame, [southwest('SLC', 'DEN', '2027-04-10T07:00', '2027-04-10T08:30')]]],
       [l, outSame],
@@ -88,8 +88,8 @@ describe('buildItineraries', () => {
   });
 
   it('keeps the cheapest date per route and sorts by total', () => {
-    const later = cashLookup(p, 'SLC', 'MAN', '2027-04-11');
-    const lhr = cashLookup(p, 'SLC', 'LHR', '2027-04-10');
+    const later = cashLookup(p, 'SLC', 'MAN', { depart: '2027-04-11', ret: '2027-04-21' });
+    const lhr = cashLookup(p, 'SLC', 'LHR', { depart: '2027-04-10', ret: '2027-04-20' });
     const trips = build(
       [
         [slcMan, [nonstop(1400, 'SLC', 'MAN', '2027-04-10T09:00')]],

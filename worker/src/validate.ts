@@ -1,10 +1,15 @@
-import { DEFAULT_HUBS, MAX_LOOKUPS_PER_SEARCH } from './config';
-import { phase1 } from './plan';
+import { DEFAULT_HUBS, MAX_LOOKUPS_PER_SEARCH, REFINE_TOP_ROUTES } from './config';
+import { datePairs, datesFor, daysBetween, refinePairs, samplesPerRoute } from './dates';
+import { phase1, routes } from './plan';
 import { expand, normalizePick, pickName } from './places';
-import type { SearchParams } from './types';
+import type { DateRule, SearchParams } from './types';
 
 const AIRPORT = /^[A-Z]{3}$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+/** A range longer than this is almost certainly a typo, and would make huge pair lists. */
+const MAX_RANGE_DAYS = 366;
 
 export type Parsed = { ok: true; params: SearchParams } | { ok: false; error: string };
 
@@ -30,6 +35,39 @@ function picks(v: unknown, field: string): string[] | string {
   return out;
 }
 
+function isDate(v: unknown): v is string {
+  return typeof v === 'string' && DATE.test(v) && !Number.isNaN(Date.parse(v)) && new Date(`${v}T00:00:00Z`).toISOString().startsWith(v);
+}
+
+/** One side of "when": `what` is "leave" or "return", for the messages. */
+function dateRule(v: unknown, what: string): DateRule | string {
+  if (typeof v !== 'object' || v === null) return `Pick when to ${what}`;
+  const r = v as Record<string, unknown>;
+  const days = r.weekdays ?? [];
+  if (!Array.isArray(days) || !days.every((d) => Number.isInteger(d) && d >= 0 && d <= 6)) return `Pick ${what} days of the week from Sunday to Saturday`;
+  const weekdays = [...new Set(days as number[])].sort();
+
+  if (r.mode === 'exact') {
+    if (!isDate(r.date)) return `Pick a ${what} date`;
+    const flex = intIn(r.flex ?? 0, 0, 3);
+    if (flex === null || Number.isNaN(flex)) return '± days must be 0 to 3';
+    return { mode: 'exact', date: r.date, flex, weekdays };
+  }
+  if (r.mode === 'range') {
+    if (!isDate(r.start) || !isDate(r.end)) return `Pick the first and last ${what} dates`;
+    if (r.end < r.start) return `The last ${what} date is before the first`;
+    if (daysBetween(r.start, r.end) > MAX_RANGE_DAYS) return `Keep the ${what} dates within a year`;
+    return { mode: 'range', start: r.start, end: r.end, weekdays };
+  }
+  if (r.mode === 'months') {
+    const months = Array.isArray(r.months) ? [...new Set(r.months.map(String))].sort() : [];
+    if (!months.length || !months.every((m) => MONTH.test(m))) return `Pick at least one ${what} month`;
+    if (months.length > 13) return `Pick at most 13 ${what} months`;
+    return { mode: 'months', months, weekdays };
+  }
+  return `Pick when to ${what}`;
+}
+
 function intIn(v: unknown, min: number, max: number): number | null {
   if (v === null || v === undefined || v === '') return null;
   const n = Number(v);
@@ -50,19 +88,23 @@ export function parseSearch(body: unknown, today: string): Parsed {
   const home = String(b.home ?? 'SLC').trim().toUpperCase();
   if (!AIRPORT.test(home)) return { ok: false, error: 'Home must be a 3-letter airport code' };
 
-  const departDate = String(b.departDate ?? '');
-  if (!DATE.test(departDate) || Number.isNaN(Date.parse(departDate))) return { ok: false, error: 'Pick a departure date' };
-  if (departDate < today) return { ok: false, error: 'Departure date is in the past' };
-
   const tripType = b.tripType === 'ow' ? 'ow' : 'rt';
-  const flexDays = intIn(b.flexDays ?? 0, 0, 3);
-  const nights = tripType === 'rt' ? intIn(b.nights, 1, 60) : 0;
+  const leave = dateRule(b.leave, 'leave');
+  if (typeof leave === 'string') return { ok: false, error: leave };
+  const leaveDates = datesFor(leave);
+  if (leaveDates.length === 0) return { ok: false, error: 'No leave dates fall on those days of the week' };
+  if (leaveDates.every((d) => d < today)) return { ok: false, error: 'The leave dates are all in the past' };
+
+  const ret = tripType === 'rt' ? dateRule(b.ret, 'return') : null;
+  if (typeof ret === 'string') return { ok: false, error: ret };
+  const minNights = tripType === 'rt' ? intIn(b.minNights, 1, 365) : null;
+  const maxNights = tripType === 'rt' ? intIn(b.maxNights, 1, 365) : null;
+  if (Number.isNaN(minNights) || Number.isNaN(maxNights)) return { ok: false, error: 'Nights must be 1 to 365' };
+  if (minNights !== null && maxNights !== null && minNights > maxNights) return { ok: false, error: 'Fewest nights is more than most nights' };
   const maxStops = intIn(b.maxStops, 0, 2);
   const maxHours = intIn(b.maxHours, 1, 60);
   const travelers = intIn(b.travelers ?? 1, 1, 9);
   const targetPrice = intIn(b.targetPrice, 1, 100000);
-  if (flexDays === null || Number.isNaN(flexDays)) return { ok: false, error: '± days must be 0 to 3' };
-  if (nights === null || Number.isNaN(nights)) return { ok: false, error: 'Nights must be 1 to 60' };
   if (Number.isNaN(maxStops)) return { ok: false, error: 'Max stops must be 0, 1, or 2' };
   if (Number.isNaN(maxHours)) return { ok: false, error: 'Max hours must be 1 to 60' };
   if (travelers === null || Number.isNaN(travelers)) return { ok: false, error: 'Travelers must be 1 to 9' };
@@ -79,10 +121,11 @@ export function parseSearch(body: unknown, today: string): Parsed {
     origins: expand(originPicks),
     destinations: expand(destinationPicks),
     hubs,
-    departDate,
-    flexDays,
     tripType,
-    nights,
+    leave,
+    ret,
+    minNights,
+    maxNights,
     maxStops,
     maxHours,
     travelers,
@@ -92,17 +135,37 @@ export function parseSearch(body: unknown, today: string): Parsed {
   };
   if (params.destinations.length === 0) return { ok: false, error: 'Add a destination airport or place' };
   if (!params.name) params.name = defaultName(params);
+  if (datePairs(params, today).length === 0) {
+    return { ok: false, error: 'No return date comes after a leave date with those nights. Check the dates.' };
+  }
 
-  const size = estimate(params, today);
+  const size = estimate(params, today).lookups;
   if (size > MAX_LOOKUPS_PER_SEARCH) {
     return { ok: false, error: `That search needs about ${size} lookups; the limit is ${MAX_LOOKUPS_PER_SEARCH}. Drop some airports or places.` };
   }
   return { ok: true, params };
 }
 
-/** First-pass lookups, which is nearly all of a big search's cost. */
-export function estimate(p: SearchParams, today: string): number {
-  return phase1(p, today).length;
+export interface Estimate {
+  /** First-pass lookups, which is nearly all of a big search's cost, and what the limit applies to. */
+  lookups: number;
+  /** Leave/return combinations the dates allow. */
+  pairs: number;
+  /** How many of them the first pass tries on every route. */
+  samples: number;
+  /** How many the cheapest routes then try each. */
+  refine: number;
+  /** A rough ceiling on second-pass cash lookups, for the time estimate. */
+  later: number;
+}
+
+export function estimate(p: SearchParams, today: string): Estimate {
+  const pairs = datePairs(p, today).length;
+  const routeCount = routes(p).length;
+  const samples = samplesPerRoute(pairs, routeCount);
+  const refine = refinePairs(p, today).length;
+  const refined = Math.min(routeCount, REFINE_TOP_ROUTES + p.origins.length);
+  return { lookups: phase1(p, today).length, pairs, samples, refine, later: refined * Math.max(refine - samples, 0) };
 }
 
 function defaultName(p: SearchParams): string {

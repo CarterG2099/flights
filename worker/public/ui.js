@@ -30,6 +30,82 @@ const num = (v) => (v === '' || v === null || v === undefined ? null : Number(v)
 
 const list = (v) => (Array.isArray(v) ? [...v] : []);
 
+export const DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+export function addDays(iso, n) {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+/** `2027-01` → `Jan ’27`. */
+export function monthLabel(ym) {
+  return `${MONTHS[Number(ym.slice(5, 7)) - 1]} ’${ym.slice(2, 4)}`;
+}
+
+/** This month and the next ones, for the month chips: [{ value: '2026-12', label: 'Dec ’26' }, …]. */
+export function upcomingMonths(today, n = 13) {
+  let y = Number(today.slice(0, 4));
+  let m = Number(today.slice(5, 7));
+  const out = [];
+  for (let i = 0; i < n; i++) {
+    const value = `${y}-${String(m).padStart(2, '0')}`;
+    out.push({ value, label: monthLabel(value) });
+    if (++m > 12) {
+      m = 1;
+      y++;
+    }
+  }
+  return out;
+}
+
+/**
+ * One side of "when" from the form. Fields are named after the side:
+ * leaveMode, leaveDate, leaveFlex, leaveStart, leaveEnd, leaveMonths, leaveDays.
+ */
+export function dateRule(f, side) {
+  const weekdays = list(f[`${side}Days`]).map(Number);
+  const mode = f[`${side}Mode`];
+  if (mode === 'range') return { mode, start: f[`${side}Start`] || null, end: f[`${side}End`] || null, weekdays };
+  if (mode === 'months') return { mode, months: list(f[`${side}Months`]), weekdays };
+  return { mode: 'exact', date: f[`${side}Date`] || null, flex: Number(f[`${side}Flex`] || 0), weekdays };
+}
+
+function shortDay(iso) {
+  return new Date(`${iso}T12:00:00Z`).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' });
+}
+
+function orList(xs) {
+  if (xs.length <= 1) return xs.join('');
+  if (xs.length === 2) return `${xs[0]} or ${xs[1]}`;
+  return `${xs.slice(0, -1).join(', ')}, or ${xs[xs.length - 1]}`;
+}
+
+/** `Sat, Apr 10 ±2`, `Mar 1 – May 31`, `Mar ’27, Apr ’27`, each maybe with `, Fri or Sat only`. */
+export function ruleText(r) {
+  const base =
+    r.mode === 'exact' ? `${day(r.date)}${r.flex ? ` ±${r.flex}` : ''}`
+    : r.mode === 'range' ? `${shortDay(r.start)} – ${shortDay(r.end)}`
+    : r.months.map(monthLabel).join(', ');
+  return r.weekdays.length ? `${base}, ${orList(r.weekdays.map((d) => DAYS[d]))} only` : base;
+}
+
+function nightsText(min, max) {
+  if (min !== null && min === max) return ` · ${min} night${min === 1 ? '' : 's'}`;
+  if (min !== null && max !== null) return ` · ${min}–${max} nights`;
+  if (min !== null) return ` · ${min}+ nights`;
+  if (max !== null) return ` · up to ${max} night${max === 1 ? '' : 's'}`;
+  return '';
+}
+
+/** The line under a search's name: when it leaves and comes back. */
+export function whenText(p) {
+  const leave = `Leave ${ruleText(p.leave)}`;
+  if (!p.ret) return `${leave} · one way`;
+  return `${leave} · back ${ruleText(p.ret)}${nightsText(p.minNights, p.maxNights)}`;
+}
+
 /**
  * The form's values to the body POST /api/searches expects. Fields from a
  * picker (origins, destinations, home, hubs) arrive as lists of picks.
@@ -40,10 +116,11 @@ export function searchBody(f) {
     name: f.name.trim(),
     origins: list(f.origins),
     destinations: list(f.destinations),
-    departDate: f.departDate,
-    flexDays: Number(f.flexDays || 0),
     tripType: rt ? 'rt' : 'ow',
-    nights: rt ? num(f.nights) : null,
+    leave: dateRule(f, 'leave'),
+    ret: rt ? dateRule(f, 'ret') : null,
+    minNights: rt ? num(f.minNights) : null,
+    maxNights: rt ? num(f.maxNights) : null,
     maxStops: num(f.maxStops),
     maxHours: num(f.maxHours),
     travelers: Number(f.travelers || 1),

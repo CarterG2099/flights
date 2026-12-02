@@ -1,15 +1,10 @@
 import { REFINE_TOP_ROUTES, SOUTHWEST } from './config';
+import { addDays, datePairs, type DatePair, refinePairs, samplesPerRoute, spread } from './dates';
 import { passes } from './fares';
 import type { FareOption, Lookup, SearchParams } from './types';
 
 export function lookupKey(l: Lookup): string {
   return [l.kind, l.from, l.to, l.date, l.ret ?? '', l.maxStops ?? 'any', l.airline ?? ''].join('|');
-}
-
-export function addDays(date: string, n: number): string {
-  const d = new Date(`${date}T00:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + n);
-  return d.toISOString().slice(0, 10);
 }
 
 /** Hubs only count when buddy passes are on, and home is never its own hub. */
@@ -21,12 +16,15 @@ export function cashOrigins(p: SearchParams): string[] {
   return unique([...p.origins, ...activeHubs(p)]);
 }
 
-export function returnDate(p: SearchParams, depart: string): string | null {
-  return p.tripType === 'rt' ? addDays(depart, p.nights) : null;
+/** Every from→to the search prices, before dates. */
+export function routes(p: SearchParams): { from: string; to: string }[] {
+  const out: { from: string; to: string }[] = [];
+  for (const from of cashOrigins(p)) for (const to of p.destinations) if (from !== to) out.push({ from, to });
+  return out;
 }
 
-export function cashLookup(p: SearchParams, from: string, to: string, depart: string): Lookup {
-  return { kind: p.tripType, from, to, date: depart, ret: returnDate(p, depart), maxStops: p.maxStops, airline: null };
+export function cashLookup(p: SearchParams, from: string, to: string, pair: DatePair): Lookup {
+  return { kind: p.tripType, from, to, date: pair.depart, ret: pair.ret, maxStops: p.maxStops, airline: null };
 }
 
 /** Standby legs are nonstop Southwest only; a connection on standby is two chances to get bumped. */
@@ -34,31 +32,40 @@ export function southwestLookup(from: string, to: string, date: string): Lookup 
   return { kind: 'ow', from, to, date, ret: null, maxStops: 0, airline: SOUTHWEST };
 }
 
-/** First pass: the exact date, every origin against every destination. */
+/**
+ * First pass: every route, on a few date pairs spread across the dates. For
+ * "Apr 10 ± 2" with one sample that's the exact dates, as before.
+ */
 export function phase1(p: SearchParams, today: string): Lookup[] {
-  if (p.departDate < today) return [];
+  const rs = routes(p);
+  const pairs = datePairs(p, today);
+  const samples = spread(pairs, samplesPerRoute(pairs.length, rs.length));
   const out: Lookup[] = [];
-  for (const from of cashOrigins(p)) {
-    for (const to of p.destinations) {
-      if (from !== to) out.push(cashLookup(p, from, to, p.departDate));
-    }
-  }
+  for (const { from, to } of rs) for (const pair of samples) out.push(cashLookup(p, from, to, pair));
   return out;
 }
 
 /**
- * Second pass: ±days on the cheapest routes from the first pass, plus the
- * Southwest schedules any buddy-pass route among them needs.
+ * Second pass: every date pair (up to the per-route cap) on the cheapest
+ * routes from the first pass, plus the Southwest schedules any buddy-pass
+ * route among them needs.
+ *
+ * `done` is what the search already looked up, so the ranking uses the
+ * samples it really fetched (even if the first pass ran past midnight), and
+ * none of them is fetched again.
  *
  * The cheapest route from each of your own airports is always refined too, so
  * every buddy-pass result has a fair "buy it straight from home" price to beat.
  */
-export function phase2(p: SearchParams, results: Map<string, FareOption[]>, today: string): Lookup[] {
+export function phase2(p: SearchParams, done: Lookup[], results: Map<string, FareOption[]>, today: string): Lookup[] {
   const best = new Map<string, { from: string; to: string; price: number }>();
-  for (const l of phase1(p, today)) {
+  for (const l of done) {
+    if (l.airline !== null) continue;
     const price = cheapest(results.get(lookupKey(l)) ?? [], p);
     if (price === null) continue;
-    best.set(`${l.from}>${l.to}`, { from: l.from, to: l.to, price });
+    const k = `${l.from}>${l.to}`;
+    const seen = best.get(k);
+    if (!seen || price < seen.price) best.set(k, { from: l.from, to: l.to, price });
   }
   const ranked = [...best.values()].sort((a, b) => a.price - b.price);
   const chosen = new Map(ranked.slice(0, REFINE_TOP_ROUTES).map((r) => [`${r.from}>${r.to}`, r]));
@@ -67,22 +74,19 @@ export function phase2(p: SearchParams, results: Map<string, FareOption[]>, toda
     if (first) chosen.set(`${first.from}>${first.to}`, first);
   }
 
-  const offsets: number[] = [];
-  for (let i = -p.flexDays; i <= p.flexDays; i++) offsets.push(i);
-  const departs = offsets.map((o) => addDays(p.departDate, o)).filter((d) => d >= today);
-
+  const pairs = refinePairs(p, today);
   const hubs = new Set(activeHubs(p));
   const out: Lookup[] = [];
   for (const { from, to } of chosen.values()) {
-    for (const d of departs) {
-      if (d !== p.departDate) out.push(cashLookup(p, from, to, d));
+    for (const pair of pairs) {
+      out.push(cashLookup(p, from, to, pair));
       if (!hubs.has(from)) continue;
-      out.push(southwestLookup(p.home, from, d), southwestLookup(p.home, from, addDays(d, -1)));
-      const ret = returnDate(p, d);
-      if (ret) out.push(southwestLookup(from, p.home, ret), southwestLookup(from, p.home, addDays(ret, 1)));
+      out.push(southwestLookup(p.home, from, pair.depart), southwestLookup(p.home, from, addDays(pair.depart, -1)));
+      if (pair.ret) out.push(southwestLookup(from, p.home, pair.ret), southwestLookup(from, p.home, addDays(pair.ret, 1)));
     }
   }
-  return dedupe(out).filter((l) => l.date >= today);
+  const already = new Set(done.map(lookupKey));
+  return dedupe(out).filter((l) => l.date >= today && !already.has(lookupKey(l)));
 }
 
 function cheapest(options: FareOption[], p: SearchParams): number | null {

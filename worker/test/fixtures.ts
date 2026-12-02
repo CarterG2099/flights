@@ -1,4 +1,4 @@
-import type { FareOption, SearchParams, Segment } from '../src/types';
+import type { DateRule, FareOption, SearchParams, Segment } from '../src/types';
 
 export function seg(from: string, to: string, dep: string, arr: string, durationMin: number, airline = 'DL', flightNo = '100'): Segment {
   return { from, to, dep, arr, durationMin, airline, flightNo };
@@ -18,6 +18,10 @@ export function southwest(from: string, to: string, dep: string, arr: string): F
   return opt(99, [seg(from, to, dep, arr, 90, 'WN', '1234')], ['Southwest']);
 }
 
+export function exact(date: string, flex = 0, weekdays: number[] = []): DateRule {
+  return { mode: 'exact', date, flex, weekdays };
+}
+
 export function params(over: Partial<SearchParams> = {}): SearchParams {
   return {
     name: 'Test',
@@ -27,10 +31,11 @@ export function params(over: Partial<SearchParams> = {}): SearchParams {
     origins: ['SLC'],
     destinations: ['MAN'],
     hubs: ['DEN'],
-    departDate: '2027-04-10',
-    flexDays: 0,
     tripType: 'rt',
-    nights: 10,
+    leave: exact('2027-04-10'),
+    ret: exact('2027-04-20'),
+    minNights: null,
+    maxNights: null,
     maxStops: null,
     maxHours: null,
     travelers: 2,

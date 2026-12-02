@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from 'vitest';
 import { CLAIM_TIMEOUT_MS, SERPAPI_MONTHLY_CAP, WATCH_INTERVAL_MS } from '../src/config';
 import { claimWork, createSearch, deleteSearch, getSearch, ingest, progress, type LookupResult } from '../src/store';
 import type { FareOption, Itinerary, Lookup } from '../src/types';
-import { nonstop, params, southwest } from './fixtures';
+import { exact, nonstop, params, southwest } from './fixtures';
 
 const T0 = Date.parse('2027-01-01T12:00:00Z');
 const OWNER = 'carter@example.com';
@@ -42,18 +42,25 @@ async function results(id: string): Promise<Itinerary[]> {
 }
 
 describe('a search from start to finish', () => {
-  it('runs the exact date, then ±days and Southwest schedules, then ranks the buddy trip first', async () => {
-    const { id, notices: atStart } = await createSearch(env.DB, OWNER, params({ flexDays: 1 }), T0);
+  it('samples dates, then the rest and Southwest schedules, then ranks the buddy trip first', async () => {
+    const { id, notices: atStart } = await createSearch(env.DB, OWNER, params({ leave: exact('2027-04-10', 2) }), T0);
     expect(atStart).toEqual([]);
     expect((await getSearch(env.DB, id))!.phase).toBe(1);
 
     const first = await scrape(T0, manchester());
-    expect(first.work.lookups.map((l) => `${l.from}>${l.to}`).sort()).toEqual(['DEN>MAN', 'SLC>MAN']);
+    // Three sample leave dates (the 8th, 10th, and 12th) on each of the two routes.
+    expect(first.work.lookups.map((l) => `${l.from}>${l.to}@${l.date}`).sort()).toEqual([
+      'DEN>MAN@2027-04-08', 'DEN>MAN@2027-04-10', 'DEN>MAN@2027-04-12',
+      'SLC>MAN@2027-04-08', 'SLC>MAN@2027-04-10', 'SLC>MAN@2027-04-12',
+    ]);
     expect(first.notices).toEqual([]);
     expect((await getSearch(env.DB, id))!.phase).toBe(2);
 
     const second = await scrape(T0, manchester());
     expect(second.work.lookups.some((l) => l.airline === 'WN')).toBe(true);
+    expect(second.work.lookups.filter((l) => l.airline === null).map((l) => l.date).sort()).toEqual([
+      '2027-04-09', '2027-04-09', '2027-04-11', '2027-04-11',
+    ]);
     expect(second.notices).toEqual([
       { owner: OWNER, title: 'Results ready: Test', body: 'Cheapest is $600 per person.', url: `/#/search/${id}` },
     ]);

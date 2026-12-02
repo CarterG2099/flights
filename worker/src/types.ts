@@ -1,5 +1,14 @@
 export type TripType = 'rt' | 'ow';
 
+/**
+ * Which days a leave or return can be. `weekdays` (0 = Sunday) narrows any
+ * mode to those days; empty means every day.
+ */
+export type DateRule =
+  | { mode: 'exact'; date: string; flex: number; weekdays: number[] }
+  | { mode: 'range'; start: string; end: string; weekdays: number[] }
+  | { mode: 'months'; months: string[]; weekdays: number[] };
+
 export interface SearchParams {
   name: string;
   /** Where buddy-pass trips start and end. */
@@ -14,10 +23,13 @@ export interface SearchParams {
   destinations: string[];
   /** Southwest cities to try flying standby to before the paid flight. */
   hubs: string[];
-  departDate: string;
-  flexDays: number;
   tripType: TripType;
-  nights: number;
+  leave: DateRule;
+  /** Null for one way. */
+  ret: DateRule | null;
+  /** Nights between leaving and coming back; null is no limit. */
+  minNights: number | null;
+  maxNights: number | null;
   maxStops: number | null;
   maxHours: number | null;
   travelers: number;

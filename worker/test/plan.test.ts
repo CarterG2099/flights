@@ -1,111 +1,154 @@
 import { describe, expect, it } from 'vitest';
-import { activeHubs, addDays, cashLookup, lookupKey, phase1, phase2, southwestLookup } from '../src/plan';
-import type { FareOption } from '../src/types';
-import { nonstop, params } from './fixtures';
+import { MAX_PAIRS_PER_ROUTE } from '../src/config';
+import { activeHubs, cashLookup, lookupKey, phase1, phase2, routes, southwestLookup } from '../src/plan';
+import type { FareOption, Lookup, SearchParams } from '../src/types';
+import { exact, nonstop, params } from './fixtures';
 
 const TODAY = '2027-01-01';
+const APR10 = { depart: '2027-04-10', ret: '2027-04-20' };
 
-describe('dates and keys', () => {
-  it('adds days across month and year ends', () => {
-    expect(addDays('2027-01-31', 1)).toBe('2027-02-01');
-    expect(addDays('2027-01-01', -1)).toBe('2026-12-31');
-  });
-
+describe('keys and routes', () => {
   it('gives different keys to lookups that differ only in airline or stops', () => {
-    const a = cashLookup(params(), 'DEN', 'MAN', '2027-04-10');
+    const a = cashLookup(params(), 'DEN', 'MAN', APR10);
     expect(lookupKey(a)).not.toBe(lookupKey({ ...a, airline: 'WN' }));
     expect(lookupKey(a)).not.toBe(lookupKey({ ...a, maxStops: 0 }));
     expect(lookupKey(a)).toBe('rt|DEN|MAN|2027-04-10|2027-04-20|any|');
   });
-});
 
-describe('hubs', () => {
   it('uses no hubs when buddy passes are off, and never home as a hub', () => {
     expect(activeHubs(params({ buddyPass: false }))).toEqual([]);
     expect(activeHubs(params({ hubs: ['SLC', 'DEN'] }))).toEqual(['DEN']);
   });
+
+  it('pairs every origin and hub with every destination, but never a city with itself', () => {
+    const rs = routes(params({ origins: ['SLC', 'BOI'], destinations: ['MAN', 'DEN'] })).map((r) => `${r.from}>${r.to}`);
+    expect(rs.sort()).toEqual(['BOI>DEN', 'BOI>MAN', 'DEN>MAN', 'SLC>DEN', 'SLC>MAN']);
+  });
 });
 
 describe('phase1', () => {
-  it('checks every origin and hub against every destination on the exact date', () => {
+  it('checks every route on the exact dates', () => {
     const ls = phase1(params({ origins: ['SLC', 'BOI'], destinations: ['MAN', 'LHR'] }), TODAY);
-    expect(ls.map((l) => `${l.from}>${l.to}`).sort()).toEqual(
-      ['BOI>LHR', 'BOI>MAN', 'DEN>LHR', 'DEN>MAN', 'SLC>LHR', 'SLC>MAN'],
-    );
-    expect(new Set(ls.map((l) => l.date))).toEqual(new Set(['2027-04-10']));
-    expect(ls[0]!.ret).toBe('2027-04-20');
+    expect(ls.map((l) => `${l.from}>${l.to}`).sort()).toEqual(['BOI>LHR', 'BOI>MAN', 'DEN>LHR', 'DEN>MAN', 'SLC>LHR', 'SLC>MAN']);
+    expect(new Set(ls.map((l) => `${l.date}/${l.ret}`))).toEqual(new Set(['2027-04-10/2027-04-20']));
   });
 
-  it('skips a destination that is also the origin', () => {
-    expect(phase1(params({ destinations: ['DEN', 'MAN'] }), TODAY).some((l) => l.from === 'DEN' && l.to === 'DEN')).toBe(false);
+  it('samples three date pairs spread across flexible dates, including the exact ones', () => {
+    const ls = phase1(params({ leave: exact('2027-04-10', 2) }), TODAY).filter((l) => l.from === 'SLC');
+    expect(ls.map((l) => l.date)).toEqual(['2027-04-08', '2027-04-10', '2027-04-12']);
   });
 
-  it('plans nothing for a date already gone', () => {
-    expect(phase1(params({ departDate: '2026-12-31' }), TODAY)).toEqual([]);
+  it('samples just one pair per route when a search has too many routes for three', () => {
+    // 1,000 destinations × (home + DEN) = 2,000 routes, over the 1,500 sampling budget.
+    const destinations = Array.from({ length: 1000 }, (_, i) => `Q${String.fromCharCode(65 + Math.floor(i / 26) % 26)}${String.fromCharCode(65 + (i % 26))}`);
+    const p = params({ destinations: [...new Set(destinations)], leave: exact('2027-04-10', 1), ret: exact('2027-04-20', 1) });
+    const ls = phase1(p, TODAY);
+    expect(ls).toHaveLength(routes(p).length);
+    expect(new Set(ls.map((l) => `${l.date}/${l.ret}`))).toEqual(new Set(['2027-04-10/2027-04-20']));
+  });
+
+  it('plans nothing when every leave date is gone', () => {
+    expect(phase1(params({ leave: exact('2026-12-31'), ret: exact('2027-01-05') }), TODAY)).toEqual([]);
   });
 
   it('plans one-way lookups without a return date', () => {
-    expect(phase1(params({ tripType: 'ow' }), TODAY)[0]!.ret).toBeNull();
+    expect(phase1(params({ tripType: 'ow', ret: null }), TODAY)[0]!.ret).toBeNull();
   });
 });
 
 describe('phase2', () => {
-  function results(prices: Record<string, number>, p = params()): Map<string, FareOption[]> {
-    const m = new Map<string, FareOption[]>();
-    for (const [route, price] of Object.entries(prices)) {
-      const [from, to] = route.split('>') as [string, string];
-      m.set(lookupKey(cashLookup(p, from, to, p.departDate)), [nonstop(price, from, to, `${p.departDate}T12:00`)]);
+  /** Runs phase1 and prices each route; `byDate` overrides a single route on a single leave date. */
+  function firstPass(p: SearchParams, prices: Record<string, number>, byDate: Record<string, number> = {}) {
+    const done = phase1(p, TODAY);
+    const results = new Map<string, FareOption[]>();
+    for (const l of done) {
+      const price = byDate[`${l.from}>${l.to}@${l.date}`] ?? prices[`${l.from}>${l.to}`];
+      if (price !== undefined) results.set(lookupKey(l), [nonstop(price, l.from, l.to, `${l.date}T12:00`)]);
     }
-    return m;
+    return { done, results };
   }
+  const run = (p: SearchParams, prices: Record<string, number>, byDate?: Record<string, number>): Lookup[] => {
+    const { done, results } = firstPass(p, prices, byDate);
+    return phase2(p, done, results, TODAY);
+  };
+  const flexible = { leave: exact('2027-04-10', 2) };
+  const seven = ['A01', 'A02', 'A03', 'A04', 'A05', 'A06', 'A07'];
 
   it('refines only the five cheapest routes, plus the cheapest from each of your own airports', () => {
-    const p = params({ buddyPass: false, flexDays: 1, origins: ['SLC'], destinations: ['A01', 'A02', 'A03', 'A04', 'A05', 'A06', 'A07'] });
-    const r = results({ 'SLC>A01': 100, 'SLC>A02': 200, 'SLC>A03': 300, 'SLC>A04': 400, 'SLC>A05': 500, 'SLC>A06': 600, 'SLC>A07': 700 }, p);
-    const routes = new Set(phase2(p, r, TODAY).map((l) => l.to));
-    expect([...routes].sort()).toEqual(['A01', 'A02', 'A03', 'A04', 'A05']);
+    const p = params({ ...flexible, buddyPass: false, destinations: seven });
+    const ls = run(p, { 'SLC>A01': 100, 'SLC>A02': 200, 'SLC>A03': 300, 'SLC>A04': 400, 'SLC>A05': 500, 'SLC>A06': 600, 'SLC>A07': 700 });
+    expect([...new Set(ls.map((l) => l.to))].sort()).toEqual(['A01', 'A02', 'A03', 'A04', 'A05']);
+  });
+
+  it('ranks a route by its cheapest sample, not just the exact dates', () => {
+    const p = params({ ...flexible, buddyPass: false, destinations: seven });
+    const prices = { 'SLC>A01': 100, 'SLC>A02': 200, 'SLC>A03': 300, 'SLC>A04': 400, 'SLC>A05': 500, 'SLC>A06': 600, 'SLC>A07': 700 };
+    const ls = run(p, prices, { 'SLC>A07@2027-04-12': 50 });
+    expect(new Set(ls.map((l) => l.to)).has('A07')).toBe(true);
+    expect(new Set(ls.map((l) => l.to)).has('A05')).toBe(false);
   });
 
   it('keeps the home route in the refine set even when hubs are all cheaper', () => {
-    const p = params({ hubs: ['DEN', 'LAX', 'LAS', 'PHX', 'SFO'], flexDays: 1 });
-    const r = results({ 'DEN>MAN': 100, 'LAX>MAN': 110, 'LAS>MAN': 120, 'PHX>MAN': 130, 'SFO>MAN': 140, 'SLC>MAN': 900 }, p);
-    expect(phase2(p, r, TODAY).some((l) => l.from === 'SLC' && l.airline === null)).toBe(true);
+    const p = params({ ...flexible, hubs: ['DEN', 'LAX', 'LAS', 'PHX', 'SFO'] });
+    const ls = run(p, { 'DEN>MAN': 100, 'LAX>MAN': 110, 'LAS>MAN': 120, 'PHX>MAN': 130, 'SFO>MAN': 140, 'SLC>MAN': 900 });
+    expect(ls.some((l) => l.from === 'SLC' && l.airline === null)).toBe(true);
   });
 
-  it('tries each ±day and fetches the Southwest schedule around each one for a hub route', () => {
-    const p = params({ flexDays: 1 });
-    const r = results({ 'DEN>MAN': 500, 'SLC>MAN': 900 }, p);
-    const keys = new Set(phase2(p, r, TODAY).map(lookupKey));
-    // ±1 day on the paid flight, but not the date phase1 already has.
-    expect(keys.has(lookupKey(cashLookup(p, 'DEN', 'MAN', '2027-04-09')))).toBe(true);
-    expect(keys.has(lookupKey(cashLookup(p, 'DEN', 'MAN', '2027-04-11')))).toBe(true);
-    expect(keys.has(lookupKey(cashLookup(p, 'DEN', 'MAN', '2027-04-10')))).toBe(false);
-    // Standby out: same day and the day before. Standby home: same day and the day after.
-    expect(keys.has(lookupKey(southwestLookup('SLC', 'DEN', '2027-04-10')))).toBe(true);
-    expect(keys.has(lookupKey(southwestLookup('SLC', 'DEN', '2027-04-09')))).toBe(true);
+  it('tries the dates the samples skipped, and the Southwest schedule around every date for a hub route', () => {
+    const p = params(flexible);
+    const keys = new Set(run(p, { 'DEN>MAN': 500, 'SLC>MAN': 900 }).map(lookupKey));
+    const at = (depart: string) => lookupKey(cashLookup(p, 'DEN', 'MAN', { depart, ret: '2027-04-20' }));
+    // Phase 1 sampled the 8th, 10th, and 12th; phase 2 fills in the rest without repeating those.
+    expect(keys.has(at('2027-04-09'))).toBe(true);
+    expect(keys.has(at('2027-04-11'))).toBe(true);
+    expect(keys.has(at('2027-04-10'))).toBe(false);
+    // Standby out: each leave date and the day before. Standby home: the return date and the day after.
+    for (const d of ['2027-04-07', '2027-04-08', '2027-04-10', '2027-04-12']) expect(keys.has(lookupKey(southwestLookup('SLC', 'DEN', d)))).toBe(true);
     expect(keys.has(lookupKey(southwestLookup('DEN', 'SLC', '2027-04-20')))).toBe(true);
     expect(keys.has(lookupKey(southwestLookup('DEN', 'SLC', '2027-04-21')))).toBe(true);
   });
 
-  it('never asks for Southwest flights for a route that starts at home', () => {
-    const p = params();
-    expect(phase2(p, results({ 'SLC>MAN': 900 }, p), TODAY).some((l) => l.airline === 'WN')).toBe(false);
+  it('caps each route at 30 date pairs, spread across the whole window', () => {
+    const p = params({
+      buddyPass: false,
+      leave: { mode: 'range', start: '2027-03-01', end: '2027-05-31', weekdays: [] },
+      ret: { mode: 'range', start: '2027-03-01', end: '2027-06-30', weekdays: [] },
+      minNights: 5,
+      maxNights: 8,
+    });
+    const { done, results } = firstPass(p, { 'SLC>MAN': 900 });
+    const later = phase2(p, done, results, TODAY);
+    const all = [...done, ...later].filter((l) => l.airline === null);
+    expect(all.length).toBeLessThanOrEqual(MAX_PAIRS_PER_ROUTE + done.length);
+    expect(later.length).toBeGreaterThan(20);
+    const departs = all.map((l) => l.date).sort();
+    expect(departs[0]! < '2027-03-10').toBe(true);
+    expect(departs[departs.length - 1]! > '2027-05-20').toBe(true);
   });
 
-  it('has nothing to do with no flex days and no buddy routes', () => {
-    const p = params({ buddyPass: false });
-    expect(phase2(p, results({ 'SLC>MAN': 900 }, p), TODAY)).toEqual([]);
+  it('never fetches again what the first pass already has', () => {
+    const p = params(flexible);
+    const { done, results } = firstPass(p, { 'DEN>MAN': 500, 'SLC>MAN': 900 });
+    const again = new Set(done.map(lookupKey));
+    expect(phase2(p, done, results, TODAY).some((l) => again.has(lookupKey(l)))).toBe(false);
+  });
+
+  it('never asks for Southwest flights for a route that starts at home', () => {
+    expect(run(params(flexible), { 'SLC>MAN': 900 }).some((l) => l.airline === 'WN')).toBe(false);
+  });
+
+  it('has nothing to do with exact dates and no buddy routes', () => {
+    expect(run(params({ buddyPass: false }), { 'SLC>MAN': 900 })).toEqual([]);
   });
 
   it('drops dates before today', () => {
-    const p = params({ departDate: '2027-01-01', flexDays: 2 });
-    const ls = phase2(p, results({ 'DEN>MAN': 500 }, p), TODAY);
+    const p = params({ leave: exact('2027-01-02', 2) });
+    const ls = run(p, { 'DEN>MAN': 500 });
     expect(ls.every((l) => l.date >= TODAY)).toBe(true);
     expect(ls.length).toBeGreaterThan(0);
   });
 
   it('ignores routes whose only fares break the limits', () => {
-    const p = params({ maxHours: 5, flexDays: 1 });
-    expect(phase2(p, results({ 'DEN>MAN': 500 }, p), TODAY)).toEqual([]);
+    expect(run(params({ ...flexible, maxHours: 5 }), { 'DEN>MAN': 500 })).toEqual([]);
   });
 });
