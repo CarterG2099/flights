@@ -8,6 +8,7 @@
   // scripts, which use ../.wrangler-auth instead of the machine's global login.
   "account_id": "2dcd8a72fa87f50c27b19bb8e5d05993",
   "workers_dev": true,
+  "routes": [{ "pattern": "flights.cartergividen.com", "custom_domain": true }],
   "assets": {
     "directory": "public",
     "binding": "ASSETS",
