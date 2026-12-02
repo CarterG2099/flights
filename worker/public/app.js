@@ -1,0 +1,285 @@
+import { day, duration, esc, eta, money, needsHomeScreen, searchBody, standbyLines, vapidKeyBytes } from './ui.js';
+
+const app = document.getElementById('app');
+let me = null;
+let poll = null;
+
+async function api(path, init = {}) {
+  const res = await fetch(path, {
+    ...init,
+    credentials: 'same-origin',
+    headers: init.body ? { 'Content-Type': 'application/json' } : undefined,
+  });
+  if (res.status === 204) return null;
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  return data;
+}
+
+// ---------- notifications ----------
+
+async function renderNotify() {
+  const el = document.getElementById('notify');
+  const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+  if (needsHomeScreen(navigator.userAgent, standalone)) {
+    el.innerHTML = `<div class="banner"><strong>Want price alerts on this iPhone?</strong>
+      Tap the Share button, choose <em>Add to Home Screen</em>, then open Flights from your Home Screen
+      and turn notifications on there. iPhones only send alerts to apps added that way.</div>`;
+    return;
+  }
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
+    el.innerHTML = '';
+    return;
+  }
+  const reg = await navigator.serviceWorker.register('/sw.js');
+  const sub = await reg.pushManager.getSubscription();
+  if (sub && Notification.permission === 'granted') {
+    el.innerHTML = `<div class="banner row"><span>Notifications are on for this device.</span>
+      <span><button class="secondary" id="push-test">Send a test</button>
+      <button class="secondary" id="push-off">Turn off</button></span></div>`;
+    document.getElementById('push-test').onclick = () => api('/api/push/test', { method: 'POST' });
+    document.getElementById('push-off').onclick = async () => {
+      await api('/api/push', { method: 'DELETE', body: JSON.stringify({ endpoint: sub.endpoint }) });
+      await sub.unsubscribe();
+      renderNotify();
+    };
+    return;
+  }
+  if (Notification.permission === 'denied') {
+    el.innerHTML = `<div class="banner">Notifications are blocked for this site. Allow them in your browser's site settings to get price alerts.</div>`;
+    return;
+  }
+  el.innerHTML = `<div class="banner row"><span>Get a notification when results are ready or a watched price drops.</span>
+    <button id="push-on">Turn on notifications</button></div>`;
+  document.getElementById('push-on').onclick = async () => {
+    // Must run straight from the tap: iOS only shows the permission prompt for a user gesture.
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') return renderNotify();
+    const fresh = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: vapidKeyBytes(me.vapidPublicKey) });
+    await api('/api/push', { method: 'POST', body: JSON.stringify(fresh.toJSON()) });
+    renderNotify();
+  };
+}
+
+// ---------- list ----------
+
+async function renderList() {
+  const searches = await api('/api/searches');
+  app.innerHTML = `
+    <div class="row"><h1>Searches</h1><a class="button" href="#/new">New search</a></div>
+    ${searches.length ? '' : '<p class="muted">No searches yet. Start one to find the cheapest way somewhere.</p>'}
+    ${searches
+      .map((s) => {
+        const p = s.params;
+        const when = p.tripType === 'rt' ? `${day(p.departDate)}, ${p.nights} nights` : `${day(p.departDate)}, one way`;
+        return `<a class="card" href="#/search/${s.id}" style="display:block;text-decoration:none;color:inherit">
+          <div class="row"><span class="route">${esc(p.name)}</span>
+            <span>${s.status === 'running' ? '<span class="muted">Searching…</span>' : s.bestPerPerson ? `<strong>${money(s.bestPerPerson)}</strong> <span class="muted small">/ person</span>` : '<span class="muted">No matches</span>'}</span></div>
+          <div class="muted small">${when}${p.flexDays ? ` ±${p.flexDays}` : ''} · ${esc(s.owner.split('@')[0])}
+            ${p.watch ? '<span class="tag watch">Watching</span>' : ''}${p.buddyPass ? '<span class="tag buddy">Buddy pass</span>' : ''}</div>
+        </a>`;
+      })
+      .join('')}`;
+}
+
+// ---------- new search ----------
+
+function renderForm() {
+  const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+  app.innerHTML = `
+    <h1>New search</h1>
+    <form id="f">
+      <div class="field"><label>Name <span class="hint">optional</span></label><input type="text" name="name" placeholder="Spring break"></div>
+
+      <fieldset><legend>Where</legend>
+        <div class="field"><label>From <span class="hint">airports you'd buy a ticket from, e.g. SLC, PVU, BOI</span></label>
+          <input type="text" name="origins" value="SLC" autocapitalize="characters"></div>
+        <div class="field"><label>To <span class="hint">specific airports, any you'd be happy landing at</span></label>
+          <input type="text" name="destinations" placeholder="MAN, LHR, DUB" autocapitalize="characters"></div>
+        <div class="field"><label>…or anywhere in</label>
+          <div class="checks">
+            ${me.regions.map((r) => `<label class="chip"><input type="checkbox" name="regions" value="${r.key}"> ${esc(r.label)}</label>`).join('')}
+            <label class="chip"><input type="checkbox" name="regions" value="anywhere"> Anywhere</label>
+          </div></div>
+      </fieldset>
+
+      <fieldset><legend>When</legend>
+        <div class="grid">
+          <div class="field"><label>Leave</label><input type="date" name="departDate" min="${tomorrow}" required></div>
+          <div class="field"><label>Flexible by</label><select name="flexDays">
+            <option value="0">Exact date</option><option value="1">± 1 day</option><option value="2">± 2 days</option><option value="3">± 3 days</option></select></div>
+          <div class="field"><label>Trip</label><select name="tripType"><option value="rt">Round trip</option><option value="ow">One way</option></select></div>
+          <div class="field" id="nights-field"><label>Nights</label><input type="number" name="nights" value="7" min="1" max="60"></div>
+        </div>
+      </fieldset>
+
+      <fieldset><legend>Limits</legend>
+        <div class="grid">
+          <div class="field"><label>Stops</label><select name="maxStops">
+            <option value="">Any</option><option value="0">Nonstop only</option><option value="1">1 stop max</option><option value="2">2 stops max</option></select></div>
+          <div class="field"><label>Max hours <span class="hint">each way</span></label><input type="number" name="maxHours" min="1" max="60" placeholder="Any"></div>
+          <div class="field"><label>Travelers</label><input type="number" name="travelers" value="2" min="1" max="9"></div>
+        </div>
+      </fieldset>
+
+      <fieldset><legend>Buddy pass</legend>
+        <label class="toggle"><input type="checkbox" name="buddyPass" checked> Also try flying Southwest standby to a bigger airport first</label>
+        <div id="buddy-fields" class="grid">
+          <div class="field"><label>Home</label><input type="text" name="home" value="SLC" autocapitalize="characters"></div>
+          <div class="field" style="grid-column: span 2"><label>Southwest cities to try</label>
+            <input type="text" name="hubs" value="${me.defaultHubs.join(', ')}" autocapitalize="characters"></div>
+        </div>
+      </fieldset>
+
+      <fieldset><legend>Watch</legend>
+        <label class="toggle"><input type="checkbox" name="watch"> Keep checking every 6 hours and alert me when it gets cheaper</label>
+        <div class="field" id="target-field"><label>Also alert when it's under <span class="hint">per person, optional</span></label>
+          <input type="number" name="targetPrice" min="1" placeholder="$"></div>
+      </fieldset>
+
+      <p class="estimate" id="estimate"></p>
+      <p class="error" id="error"></p>
+      <button type="submit">Search</button>
+    </form>`;
+
+  const form = document.getElementById('f');
+  const values = () => {
+    const fd = new FormData(form);
+    return searchBody({
+      ...Object.fromEntries(fd),
+      regions: fd.getAll('regions'),
+      buddyPass: fd.has('buddyPass'),
+      watch: fd.has('watch'),
+    });
+  };
+  const sync = () => {
+    const v = values();
+    document.getElementById('nights-field').hidden = v.tripType === 'ow';
+    document.getElementById('buddy-fields').hidden = !v.buddyPass;
+    document.getElementById('target-field').hidden = !v.watch;
+  };
+  let timer = null;
+  const estimate = () => {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      const el = document.getElementById('estimate');
+      try {
+        const { lookups } = await api('/api/estimate', { method: 'POST', body: JSON.stringify(values()) });
+        el.textContent = `${lookups} lookup${lookups === 1 ? '' : 's'} to start, ${eta(lookups)}.`;
+        document.getElementById('error').textContent = '';
+      } catch (e) {
+        el.textContent = '';
+        if (form.departDate.value) document.getElementById('error').textContent = e.message;
+      }
+    }, 400);
+  };
+  form.addEventListener('input', () => {
+    sync();
+    estimate();
+  });
+  sync();
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const button = form.querySelector('button[type=submit]');
+    button.disabled = true;
+    try {
+      const { id } = await api('/api/searches', { method: 'POST', body: JSON.stringify(values()) });
+      location.hash = `#/search/${id}`;
+    } catch (err) {
+      document.getElementById('error').textContent = err.message;
+      button.disabled = false;
+    }
+  });
+}
+
+// ---------- results ----------
+
+function tripCard(t, s) {
+  const route =
+    t.kind === 'buddy'
+      ? `${esc(s.params.home)} <span class="muted">⇢ standby ⇢</span> ${esc(t.from)} → ${esc(t.to)}`
+      : `${esc(t.from)} → ${esc(t.to)}`;
+  const dates = t.ret ? `${day(t.depart)} – ${day(t.ret)}` : `${day(t.depart)}, one way`;
+  const stops = t.stops === 0 ? 'Nonstop' : `${t.stops} stop${t.stops === 1 ? '' : 's'}`;
+  const standby = t.buddy
+    ? `<div class="standby">${standbyLines(t, s.params.home)
+        .map((l) => `<div class="${l.warn ? 'warn' : ''}">${esc(l.text)}</div>`)
+        .join('')}</div>`
+    : '';
+  return `<div class="card">
+    <div class="row">
+      <div><span class="tag ${t.kind}">${t.kind === 'buddy' ? 'Buddy pass' : 'Buy direct'}</span><span class="route">${route}</span></div>
+      <div class="price">${money(t.total)}</div>
+    </div>
+    <div class="row muted small">
+      <span>${dates} · ${esc(t.airlines.join(', '))} · ${stops} · ${duration(t.durationMin)}</span>
+      <span>${money(t.perPerson)} / person</span>
+    </div>
+    ${t.savings > 0 ? `<div class="save">Saves ${money(t.savings)} over buying from your own airports</div>` : ''}
+    ${standby}
+    <div style="margin-top:10px"><a class="button secondary" href="${esc(t.googleUrl)}" target="_blank" rel="noopener">Open in Google Flights</a></div>
+  </div>`;
+}
+
+async function renderSearch(id) {
+  const s = await api(`/api/searches/${id}`);
+  const p = s.params;
+  const running = s.status === 'running';
+  const pct = s.progress.total ? Math.round((s.progress.done / s.progress.total) * 100) : 0;
+  app.innerHTML = `
+    <p><a href="#/">← Searches</a></p>
+    <div class="row"><h1>${esc(p.name)}</h1>
+      <span>${s.owner === me.email ? `<button class="secondary" id="rerun" ${running ? 'disabled' : ''}>Search again</button>
+        <button class="danger" id="delete">Delete</button>` : ''}</span></div>
+    <p class="muted small">${p.travelers} traveler${p.travelers === 1 ? '' : 's'} · leaving ${day(p.departDate)}${p.flexDays ? ` ±${p.flexDays} days` : ''}
+      ${p.tripType === 'rt' ? ` · ${p.nights} nights` : ' · one way'}
+      ${s.lastRunAt ? ` · checked ${new Date(s.lastRunAt).toLocaleString()}` : ''}
+      ${p.watch ? '<span class="tag watch">Watching</span>' : ''}</p>
+    ${running ? `<div class="card"><div class="row"><strong>${s.phase === 1 ? 'Checking every route' : 'Trying nearby dates and Southwest schedules'}</strong>
+        <span class="muted small">${s.progress.done} of ${s.progress.total}</span></div>
+        <progress max="100" value="${pct}"></progress>
+        <p class="muted small">This keeps going if you close the page. With notifications on, you'll get one when it's done.</p></div>` : ''}
+    ${!running && !s.results.length ? '<p>No flights matched. Try looser limits, more dates, or more airports.</p>' : ''}
+    ${s.results.map((t) => tripCard(t, s)).join('')}`;
+
+  const del = document.getElementById('delete');
+  if (del) del.onclick = async () => {
+    if (!confirm('Delete this search?')) return;
+    await api(`/api/searches/${id}`, { method: 'DELETE' });
+    location.hash = '#/';
+  };
+  const rerun = document.getElementById('rerun');
+  if (rerun) rerun.onclick = async () => {
+    await api(`/api/searches/${id}/rerun`, { method: 'POST' });
+    route();
+  };
+  if (running) poll = setTimeout(() => renderSearch(id).catch(showError), 15000);
+}
+
+// ---------- routing ----------
+
+function showError(e) {
+  app.innerHTML = `<p class="error">${esc(e.message)}</p>`;
+}
+
+function route() {
+  clearTimeout(poll);
+  const hash = location.hash || '#/';
+  const m = hash.match(/^#\/search\/([0-9a-f-]{36})$/);
+  const go = m ? renderSearch(m[1]) : hash === '#/new' ? Promise.resolve(renderForm()) : renderList();
+  go.catch(showError);
+}
+
+async function start() {
+  try {
+    me = await api('/api/me');
+  } catch (e) {
+    return showError(e);
+  }
+  document.getElementById('who').textContent = me.email;
+  window.addEventListener('hashchange', route);
+  route();
+  renderNotify().catch(() => {});
+}
+
+start();

@@ -1,0 +1,32 @@
+{
+  "name": "flights-worker",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Family flight finder: site, API, and push alerts.",
+  "type": "module",
+  "scripts": {
+    "dev": "XDG_CONFIG_HOME=\"$(cd .. && pwd)/.wrangler-auth\" wrangler dev",
+    "deploy": "XDG_CONFIG_HOME=\"$(cd .. && pwd)/.wrangler-auth\" wrangler deploy",
+    "cf": "XDG_CONFIG_HOME=\"$(cd .. && pwd)/.wrangler-auth\" wrangler",
+    "cf:login": "XDG_CONFIG_HOME=\"$(cd .. && pwd)/.wrangler-auth\" wrangler login",
+    "cf:whoami": "XDG_CONFIG_HOME=\"$(cd .. && pwd)/.wrangler-auth\" wrangler whoami",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@block65/webcrypto-web-push": "^2.0.0",
+    "jose": "^6.2.19"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.10.2",
+    "@cloudflare/workers-types": "^5.20261201.1",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.170.0"
+  },
+  "allowScripts": {
+    "workerd@1.20260815.1": true,
+    "workerd@1.20261129.1": true,
+    "esbuild@0.28.2": true
+  }
+}

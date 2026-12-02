@@ -1,0 +1,251 @@
+import { createExecutionContext, env, waitOnExecutionContext } from 'cloudflare:test';
+import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { useAccessKeys } from '../src/auth';
+import type { Env } from '../src/env';
+import worker from '../src/index';
+import { sendNotices } from '../src/push';
+import { nonstop } from './fixtures';
+
+let sign: (email: string, aud?: string) => Promise<string>;
+
+beforeAll(async () => {
+  const { privateKey, publicKey } = await generateKeyPair('RS256');
+  const jwk = { ...(await exportJWK(publicKey)), kid: 'k1', alg: 'RS256' };
+  useAccessKeys(createLocalJWKSet({ keys: [jwk] }));
+  sign = (email, aud = 'test-aud') =>
+    new SignJWT({ email })
+      .setProtectedHeader({ alg: 'RS256', kid: 'k1' })
+      .setIssuer('https://family.cloudflareaccess.com')
+      .setAudience(aud)
+      .setExpirationTime('1h')
+      .sign(privateKey);
+});
+
+afterAll(() => useAccessKeys(null));
+
+beforeEach(async () => {
+  await env.DB.batch(
+    ['searches', 'search_lookups', 'lookups', 'push_subscriptions', 'serpapi_usage'].map((t) => env.DB.prepare(`DELETE FROM ${t}`)),
+  );
+});
+
+async function call(path: string, init: RequestInit & { as?: string; token?: string } = {}): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (init.as) headers.set('Cf-Access-Jwt-Assertion', await sign(init.as));
+  if (init.token) headers.set('Authorization', `Bearer ${init.token}`);
+  if (init.body) headers.set('Content-Type', 'application/json');
+  const ctx = createExecutionContext();
+  const res = await worker.fetch(new Request(`https://flights.test${path}`, { ...init, headers }), env as unknown as Env, ctx);
+  await waitOnExecutionContext(ctx);
+  return res;
+}
+
+const CARTER = 'carter@example.com';
+const MOM = 'mom@example.com';
+const search = { origins: ['SLC'], destinations: ['MAN'], departDate: '2099-04-10', nights: 10 };
+
+describe('family login', () => {
+  it('refuses requests without an Access token', async () => {
+    expect((await call('/api/me')).status).toBe(403);
+  });
+
+  it('refuses a valid token for someone not on the family list', async () => {
+    expect((await call('/api/me', { as: 'stranger@example.com' })).status).toBe(403);
+  });
+
+  it('refuses a token minted for a different Access app', async () => {
+    const headers = { 'Cf-Access-Jwt-Assertion': await sign(CARTER, 'other-app') };
+    expect((await call('/api/me', { headers })).status).toBe(403);
+  });
+
+  it('honours the local-development login only on localhost', async () => {
+    const devEnv = { ...(env as unknown as Env), DEV_USER_EMAIL: CARTER };
+    const ask = async (host: string) => {
+      const ctx = createExecutionContext();
+      const res = await worker.fetch(new Request(`http://${host}/api/me`), devEnv, ctx);
+      await waitOnExecutionContext(ctx);
+      return res.status;
+    };
+    expect(await ask('localhost:8787')).toBe(200);
+    expect(await ask('flights.cgividen20.workers.dev')).toBe(403);
+  });
+
+  it('lets a family member in, case-insensitively', async () => {
+    const res = await call('/api/me', { as: 'Carter@Example.com' });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ email: CARTER, vapidPublicKey: 'test-public-key' });
+  });
+});
+
+describe('searches', () => {
+  it('explains what is wrong with a bad search', async () => {
+    const res = await call('/api/searches', { method: 'POST', as: CARTER, body: JSON.stringify({ ...search, origins: ['SALT'] }) });
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual({ error: 'SALT is not a 3-letter airport code' });
+  });
+
+  it('estimates how many lookups a search needs', async () => {
+    const res = await call('/api/estimate', { method: 'POST', as: CARTER, body: JSON.stringify({ ...search, regions: ['europe'] }) });
+    expect(await res.json()).toEqual({ lookups: 25 });
+  });
+
+  it('creates, lists, shows, and lets only the owner delete', async () => {
+    const created = await call('/api/searches', { method: 'POST', as: CARTER, body: JSON.stringify(search) });
+    expect(created.status).toBe(201);
+    const { id } = (await created.json()) as { id: string };
+
+    const list = (await (await call('/api/searches', { as: MOM })).json()) as { id: string; owner: string }[];
+    expect(list).toEqual([expect.objectContaining({ id, owner: CARTER, status: 'running' })]);
+
+    const detail = await (await call(`/api/searches/${id}`, { as: MOM })).json();
+    expect(detail).toMatchObject({ id, status: 'running', progress: { done: 0, total: 1 }, results: [] });
+
+    expect((await call(`/api/searches/${id}`, { method: 'DELETE', as: MOM })).status).toBe(403);
+    expect((await call(`/api/searches/${id}`, { method: 'DELETE', as: CARTER })).status).toBe(204);
+    expect((await call(`/api/searches/${id}`, { as: CARTER })).status).toBe(404);
+  });
+
+  it('refuses to re-run a search that is still running', async () => {
+    const { id } = (await (await call('/api/searches', { method: 'POST', as: CARTER, body: JSON.stringify(search) })).json()) as { id: string };
+    expect((await call(`/api/searches/${id}/rerun`, { method: 'POST', as: CARTER })).status).toBe(409);
+  });
+});
+
+describe('scraper endpoints', () => {
+  it('refuse a missing or wrong token', async () => {
+    expect((await call('/api/scraper/work')).status).toBe(401);
+    expect((await call('/api/scraper/work', { token: 'test-scraper-tokeX' })).status).toBe(401);
+  });
+
+  it('do not accept a family login in place of the token', async () => {
+    expect((await call('/api/scraper/work', { as: CARTER })).status).toBe(401);
+  });
+
+  it('hand out work and take results back, finishing the search', async () => {
+    const { id } = (await (await call('/api/searches', { method: 'POST', as: CARTER, body: JSON.stringify(search) })).json()) as { id: string };
+    const work = (await (await call('/api/scraper/work?limit=10', { token: 'test-scraper-token' })).json()) as {
+      lookups: { key: string }[];
+      serpapiRemaining: number;
+    };
+    expect(work.lookups).toHaveLength(1);
+    expect(work.serpapiRemaining).toBe(200);
+
+    const results = [{ key: work.lookups[0]!.key, ok: true, source: 'scraper', options: [nonstop(900, 'SLC', 'MAN', '2099-04-10T09:00')] }];
+    const saved = await call('/api/scraper/results', { method: 'POST', token: 'test-scraper-token', body: JSON.stringify({ results }) });
+    expect(await saved.json()).toEqual({ saved: 1 });
+
+    const detail = (await (await call(`/api/searches/${id}`, { as: CARTER })).json()) as { status: string; results: { total: number }[] };
+    expect(detail.status).toBe('done');
+    expect(detail.results[0]!.total).toBe(900);
+  });
+
+  it('reject a malformed results body', async () => {
+    const res = await call('/api/scraper/results', { method: 'POST', token: 'test-scraper-token', body: '{}' });
+    expect(res.status).toBe(400);
+  });
+});
+
+describe('push', () => {
+  const b64url = (buf: ArrayBuffer) =>
+    btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+  /** What a phone's browser makes when someone allows notifications, keeping the private half for decrypting. */
+  async function browserSubscription(endpoint: string) {
+    const pair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits'])) as CryptoKeyPair;
+    const raw = new Uint8Array((await crypto.subtle.exportKey('raw', pair.publicKey)) as ArrayBuffer);
+    const auth = crypto.getRandomValues(new Uint8Array(16));
+    return {
+      endpoint,
+      keys: { p256dh: b64url(raw.buffer), auth: b64url(auth.buffer) },
+      phone: { privateKey: pair.privateKey, publicRaw: raw, auth },
+    };
+  }
+
+  async function vapidEnv(): Promise<Env> {
+    const pair = (await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])) as CryptoKeyPair;
+    const jwk = (await crypto.subtle.exportKey('jwk', pair.privateKey)) as JsonWebKey;
+    const pub = (await crypto.subtle.exportKey('raw', pair.publicKey)) as ArrayBuffer;
+    return { ...(env as unknown as Env), VAPID_PUBLIC_KEY: b64url(pub), VAPID_PRIVATE_KEY: jwk.d! };
+  }
+
+  async function hkdf(salt: Uint8Array, ikm: Uint8Array, info: Uint8Array, bytes: number): Promise<Uint8Array> {
+    const key = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+    return new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, key, bytes * 8));
+  }
+
+  const concat = (...parts: Uint8Array[]) => {
+    const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+    let i = 0;
+    for (const p of parts) out.set(p, (i += p.length) - p.length);
+    return out;
+  };
+
+  /**
+   * Decrypts a push body the way a phone does, written straight from RFC 8291
+   * section 3.4 and RFC 8188 section 2, independently of the library.
+   */
+  async function phoneDecrypts(body: Uint8Array, phone: Awaited<ReturnType<typeof browserSubscription>>['phone']): Promise<string> {
+    const salt = body.slice(0, 16);
+    const idlen = body[20]!;
+    const serverPublic = body.slice(21, 21 + idlen);
+    const ciphertext = body.slice(21 + idlen);
+    const serverKey = await crypto.subtle.importKey('raw', serverPublic, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+    // workers-types spells the standard `public` member `$public`.
+    const ecdhParams = { name: 'ECDH', public: serverKey } as unknown as SubtleCryptoDeriveKeyAlgorithm;
+    const ecdh = new Uint8Array(await crypto.subtle.deriveBits(ecdhParams, phone.privateKey, 256));
+    const enc = new TextEncoder();
+    const ikm = await hkdf(phone.auth, ecdh, concat(enc.encode('WebPush: info\0'), phone.publicRaw, serverPublic), 32);
+    const cek = await hkdf(salt, ikm, enc.encode('Content-Encoding: aes128gcm\0'), 16);
+    const nonce = await hkdf(salt, ikm, enc.encode('Content-Encoding: nonce\0'), 12);
+    const key = await crypto.subtle.importKey('raw', cek, 'AES-GCM', false, ['decrypt']);
+    const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce }, key, ciphertext));
+    const end = plain.lastIndexOf(2); // last-record delimiter, then zero padding
+    return new TextDecoder().decode(plain.slice(0, end));
+  }
+
+  it('rejects something that is not a push subscription', async () => {
+    const res = await call('/api/push', { method: 'POST', as: CARTER, body: JSON.stringify({ endpoint: 'http://insecure' }) });
+    expect(res.status).toBe(400);
+  });
+
+  it('sends an encrypted, signed notification to each of the owner’s phones only', async () => {
+    const sub = await browserSubscription('https://fcm.googleapis.com/fcm/send/abc');
+    expect((await call('/api/push', { method: 'POST', as: CARTER, body: JSON.stringify(sub) })).status).toBe(200);
+    await call('/api/push', { method: 'POST', as: MOM, body: JSON.stringify(await browserSubscription('https://web.push.apple.com/mom')) });
+
+    const sent: { url: string; headers: Headers; body: Uint8Array }[] = [];
+    const fake = (async (url: string, init: RequestInit) => {
+      sent.push({ url, headers: new Headers(init.headers), body: new Uint8Array(init.body as ArrayBuffer) });
+      return new Response(null, { status: 201 });
+    }) as unknown as typeof fetch;
+
+    const vapid = await vapidEnv();
+    const n = await sendNotices(vapid, [{ owner: CARTER, title: 'Price drop', body: 'Now $500', url: '/#/search/x' }], fake);
+    expect(n).toBe(1);
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.url).toBe(sub.endpoint);
+    expect(sent[0]!.headers.get('Authorization')).toMatch(new RegExp(`^vapid t=.+, k=${vapid.VAPID_PUBLIC_KEY}$`));
+    expect(sent[0]!.headers.get('Content-Encoding')).toBe('aes128gcm');
+    expect(new TextDecoder().decode(sent[0]!.body)).not.toContain('Price drop');
+    expect(JSON.parse(await phoneDecrypts(sent[0]!.body, sub.phone))).toEqual({ title: 'Price drop', body: 'Now $500', url: '/#/search/x' });
+  });
+
+  it('forgets a phone the push service says is gone', async () => {
+    const sub = await browserSubscription('https://web.push.apple.com/gone');
+    await call('/api/push', { method: 'POST', as: CARTER, body: JSON.stringify(sub) });
+    const gone = (async () => new Response(null, { status: 410 })) as unknown as typeof fetch;
+    expect(await sendNotices(await vapidEnv(), [{ owner: CARTER, title: 't', body: 'b', url: '/' }], gone)).toBe(0);
+    const left = await env.DB.prepare('SELECT COUNT(*) AS n FROM push_subscriptions').first<{ n: number }>();
+    expect(left!.n).toBe(0);
+  });
+
+  it('lets a person unsubscribe only their own phone', async () => {
+    const sub = await browserSubscription('https://web.push.apple.com/x');
+    await call('/api/push', { method: 'POST', as: CARTER, body: JSON.stringify(sub) });
+    await call('/api/push', { method: 'DELETE', as: MOM, body: JSON.stringify({ endpoint: sub.endpoint }) });
+    expect((await env.DB.prepare('SELECT COUNT(*) AS n FROM push_subscriptions').first<{ n: number }>())!.n).toBe(1);
+    await call('/api/push', { method: 'DELETE', as: CARTER, body: JSON.stringify({ endpoint: sub.endpoint }) });
+    expect((await env.DB.prepare('SELECT COUNT(*) AS n FROM push_subscriptions').first<{ n: number }>())!.n).toBe(0);
+  });
+});

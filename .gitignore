@@ -1,0 +1,9 @@
+node_modules/
+.wrangler/
+.wrangler-auth/
+.dev.vars
+scraper/.venv/
+__pycache__/
+.pytest_cache/
+*.bak
+secrets/

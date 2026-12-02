@@ -1,0 +1,89 @@
+:root {
+  --bg: #f5f7fa;
+  --card: #ffffff;
+  --ink: #1b2430;
+  --muted: #627084;
+  --line: #dfe4eb;
+  --brand: #1d3557;
+  --accent: #2a9d8f;
+  --warn: #b5651d;
+  --bad: #b23a48;
+  --radius: 12px;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #11161d;
+    --card: #1a212b;
+    --ink: #e6ebf2;
+    --muted: #93a0b3;
+    --line: #2b3542;
+    --brand: #8fb3e0;
+    --accent: #4cc3b4;
+    --warn: #e0a060;
+    --bad: #e07a87;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+header {
+  display: flex; justify-content: space-between; align-items: center;
+  padding: calc(12px + env(safe-area-inset-top)) 16px 12px;
+  background: var(--card); border-bottom: 1px solid var(--line);
+}
+.brand { font-weight: 700; font-size: 1.15rem; color: var(--brand); text-decoration: none; }
+#who { color: var(--muted); font-size: .85rem; }
+main, #notify { max-width: 760px; margin: 0 auto; padding: 0 16px; }
+main { padding-top: 16px; padding-bottom: 48px; }
+h1 { font-size: 1.35rem; margin: 8px 0 12px; }
+h2 { font-size: 1.05rem; margin: 20px 0 8px; }
+a { color: var(--brand); }
+.muted { color: var(--muted); }
+.small { font-size: .85rem; }
+.card {
+  background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+  padding: 14px 16px; margin: 10px 0;
+}
+.row { display: flex; gap: 12px; align-items: center; justify-content: space-between; flex-wrap: wrap; }
+button, .button {
+  font: inherit; border: 0; border-radius: 10px; padding: 10px 16px; cursor: pointer;
+  background: var(--brand); color: #fff; text-decoration: none; display: inline-block;
+}
+@media (prefers-color-scheme: dark) { button, .button { color: #11161d; } }
+button.secondary, .button.secondary { background: transparent; color: var(--brand); border: 1px solid var(--line); }
+button.danger { background: transparent; color: var(--bad); border: 1px solid var(--line); }
+button:disabled { opacity: .5; cursor: default; }
+form .field { margin: 12px 0; }
+label { display: block; font-weight: 600; margin-bottom: 4px; }
+label .hint { font-weight: 400; color: var(--muted); font-size: .85rem; }
+input[type=text], input[type=date], input[type=number], select {
+  width: 100%; font: inherit; padding: 10px 12px; border-radius: 10px;
+  border: 1px solid var(--line); background: var(--card); color: var(--ink);
+}
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
+.checks { display: flex; flex-wrap: wrap; gap: 8px; }
+.chip {
+  display: inline-flex; gap: 6px; align-items: center; font-weight: 400;
+  border: 1px solid var(--line); border-radius: 999px; padding: 6px 12px; margin: 0; background: var(--card);
+}
+.toggle { display: flex; gap: 8px; align-items: center; font-weight: 600; }
+fieldset { border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 14px 12px; margin: 16px 0; }
+legend { font-weight: 700; padding: 0 6px; }
+.error { color: var(--bad); font-weight: 600; }
+.estimate { color: var(--muted); }
+.price { font-size: 1.4rem; font-weight: 700; }
+.route { font-weight: 600; }
+.tag { display: inline-block; font-size: .75rem; font-weight: 700; padding: 2px 8px; border-radius: 999px; margin-right: 6px; }
+.tag.buddy { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
+.tag.cash { background: color-mix(in srgb, var(--brand) 14%, transparent); color: var(--brand); }
+.tag.watch { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+.save { color: var(--accent); font-weight: 600; }
+.standby { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); font-size: .9rem; }
+.standby .warn { color: var(--warn); }
+progress { width: 100%; height: 10px; }
+.banner { background: color-mix(in srgb, var(--accent) 12%, var(--card)); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; margin-top: 12px; }

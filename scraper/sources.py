@@ -1,0 +1,145 @@
+"""Where fares come from: the free Google Flights scraper, and SerpApi as the backup.
+
+Both return the same shape the Worker stores:
+    {"price": int, "airlines": [str], "segments": [{from, to, dep, arr, durationMin, airline, flightNo}]}
+For a round trip the price is the whole round trip and the segments are the outbound flight.
+"""
+
+import json
+import urllib.parse
+import urllib.request
+
+SERPAPI_URL = "https://serpapi.com/search.json"
+
+
+class Blocked(Exception):
+    """The source refused or failed the request, as opposed to finding no flights."""
+
+
+def _hhmm(date, time):
+    y, m, d = date
+    hh, mm = time
+    return f"{y:04d}-{m:02d}-{d:02d}T{hh:02d}:{mm:02d}"
+
+
+def normalize_scraper(flights):
+    """fast_flights results (Flights objects) to the Worker's shape. Unpriced results are dropped."""
+    out = []
+    for f in flights:
+        if not f.price or f.price <= 0 or not f.flights:
+            continue
+        out.append({
+            "price": int(f.price),
+            "airlines": list(f.airlines),
+            "segments": [
+                {
+                    "from": s.from_airport.code,
+                    "to": s.to_airport.code,
+                    "dep": _hhmm(s.departure.date, s.departure.time),
+                    "arr": _hhmm(s.arrival.date, s.arrival.time),
+                    "durationMin": int(s.duration),
+                    "airline": s.airline_code,
+                    "flightNo": s.flight_number,
+                }
+                for s in f.flights
+            ],
+        })
+    return out
+
+
+def fetch_scraper(lookup):
+    """Free path. Raises Blocked on any failure, including an empty answer where one makes no sense."""
+    from fast_flights import FlightQuery, Passengers, create_query, get_flights
+
+    airlines = [lookup["airline"]] if lookup["airline"] else None
+    legs = [FlightQuery(date=lookup["date"], from_airport=lookup["from"], to_airport=lookup["to"],
+                        max_stops=lookup["maxStops"], airlines=airlines)]
+    if lookup["kind"] == "rt":
+        legs.append(FlightQuery(date=lookup["ret"], from_airport=lookup["to"], to_airport=lookup["from"],
+                                max_stops=lookup["maxStops"], airlines=airlines))
+    query = create_query(
+        flights=legs,
+        trip="round-trip" if lookup["kind"] == "rt" else "one-way",
+        seat="economy",
+        passengers=Passengers(adults=1),
+        language="en-US",
+        currency="USD",
+    )
+    try:
+        found = get_flights(query)
+    except Exception as e:  # the library raises on blocks and HTTP errors
+        raise Blocked(f"scraper: {type(e).__name__}: {e}") from e
+    return accept_empty(lookup, normalize_scraper(found))
+
+
+def accept_empty(lookup, options):
+    """No Southwest flight on a route that day is a real answer. No fares at all between two
+    airports almost never is, so that counts as a failure worth retrying elsewhere."""
+    if not options and not lookup["airline"]:
+        raise Blocked("no fares returned for an open search")
+    return options
+
+
+# SerpApi `stops`: 0 any, 1 nonstop, 2 one stop or fewer, 3 two stops or fewer.
+def _serp_stops(max_stops):
+    return 0 if max_stops is None else max_stops + 1
+
+
+def serpapi_params(lookup, api_key):
+    p = {
+        "engine": "google_flights",
+        "departure_id": lookup["from"],
+        "arrival_id": lookup["to"],
+        "outbound_date": lookup["date"],
+        "type": "1" if lookup["kind"] == "rt" else "2",
+        "stops": str(_serp_stops(lookup["maxStops"])),
+        "adults": "1",
+        "currency": "USD",
+        "hl": "en",
+        "api_key": api_key,
+    }
+    if lookup["kind"] == "rt":
+        p["return_date"] = lookup["ret"]
+    if lookup["airline"]:
+        p["include_airlines"] = lookup["airline"]
+    return p
+
+
+def normalize_serpapi(body):
+    out = []
+    for item in (body.get("best_flights") or []) + (body.get("other_flights") or []):
+        price = item.get("price")
+        legs = item.get("flights") or []
+        if not isinstance(price, (int, float)) or price <= 0 or not legs:
+            continue
+        segments = []
+        for s in legs:
+            flight_no = s.get("flight_number") or ""
+            airline_code, _, number = flight_no.partition(" ")
+            segments.append({
+                "from": s["departure_airport"]["id"],
+                "to": s["arrival_airport"]["id"],
+                "dep": s["departure_airport"]["time"].replace(" ", "T"),
+                "arr": s["arrival_airport"]["time"].replace(" ", "T"),
+                "durationMin": int(s.get("duration") or 0),
+                "airline": airline_code,
+                "flightNo": number,
+            })
+        out.append({
+            "price": int(price),
+            "airlines": list(dict.fromkeys(s.get("airline", "") for s in legs if s.get("airline"))),
+            "segments": segments,
+        })
+    return out
+
+
+def fetch_serpapi(lookup, api_key, opener=urllib.request.urlopen):
+    url = f"{SERPAPI_URL}?{urllib.parse.urlencode(serpapi_params(lookup, api_key))}"
+    try:
+        with opener(url, timeout=60) as res:
+            body = json.load(res)
+    except Exception as e:
+        raise Blocked(f"serpapi: {type(e).__name__}: {e}") from e
+    if body.get("error") and "hasn't returned any results" not in body["error"]:
+        raise Blocked(f"serpapi: {body['error']}")
+    return accept_empty(lookup, normalize_serpapi(body))

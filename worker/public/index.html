@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Flights</title>
+  <meta name="theme-color" content="#1d3557">
+  <!-- Cloudflare Access guards every path, so the manifest must be fetched with the login cookie. -->
+  <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+  <link rel="apple-touch-icon" href="/icon-180.png">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Flights">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header>
+    <a href="#/" class="brand">Flights</a>
+    <span id="who"></span>
+  </header>
+  <div id="notify"></div>
+  <main id="app"><p class="muted">Loading…</p></main>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

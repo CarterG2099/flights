@@ -1,0 +1,114 @@
+import io
+import json
+from types import SimpleNamespace as NS
+
+import pytest
+
+import sources
+
+
+def sw_lookup(**over):
+    return {"key": "k", "kind": "ow", "from": "SLC", "to": "DEN", "date": "2027-04-10", "ret": None,
+            "maxStops": 0, "airline": "WN", **over}
+
+
+def cash_lookup(**over):
+    return {"key": "k", "kind": "rt", "from": "DEN", "to": "MAN", "date": "2027-04-10", "ret": "2027-04-20",
+            "maxStops": None, "airline": None, **over}
+
+
+def scraped(price, segments, airlines=("Delta",)):
+    return NS(price=price, airlines=list(airlines), flights=segments)
+
+
+def scraped_seg(frm, to, dep, arr, duration, code="DL", number="40"):
+    return NS(from_airport=NS(code=frm), to_airport=NS(code=to), departure=NS(date=dep[0], time=dep[1]),
+              arrival=NS(date=arr[0], time=arr[1]), duration=duration, airline_code=code, flight_number=number)
+
+
+class TestScraperResults:
+    def test_converts_segments_with_zero_padded_local_times(self):
+        out = sources.normalize_scraper([
+            scraped(612, [scraped_seg("DEN", "MAN", ((2027, 4, 10), (16, 5)), ((2027, 4, 11), (8, 0)), 535)]),
+        ])
+        assert out == [{
+            "price": 612,
+            "airlines": ["Delta"],
+            "segments": [{"from": "DEN", "to": "MAN", "dep": "2027-04-10T16:05", "arr": "2027-04-11T08:00",
+                          "durationMin": 535, "airline": "DL", "flightNo": "40"}],
+        }]
+
+    def test_drops_results_without_a_price_or_flights(self):
+        seg = scraped_seg("A", "B", ((2027, 1, 1), (1, 0)), ((2027, 1, 1), (2, 0)), 60)
+        assert sources.normalize_scraper([scraped(0, [seg]), scraped(None, [seg]), scraped(100, [])]) == []
+
+
+class TestEmptyAnswers:
+    def test_no_southwest_flight_that_day_is_a_real_answer(self):
+        assert sources.accept_empty(sw_lookup(), []) == []
+
+    def test_no_fares_at_all_on_an_open_search_counts_as_a_failure(self):
+        with pytest.raises(sources.Blocked):
+            sources.accept_empty(cash_lookup(), [])
+
+
+class TestSerpApiRequest:
+    def test_round_trip_with_any_stops(self):
+        p = sources.serpapi_params(cash_lookup(), "KEY")
+        assert p["type"] == "1" and p["return_date"] == "2027-04-20" and p["stops"] == "0"
+        assert "include_airlines" not in p
+
+    def test_one_way_southwest_nonstop(self):
+        p = sources.serpapi_params(sw_lookup(), "KEY")
+        assert p["type"] == "2" and "return_date" not in p
+        assert p["stops"] == "1"  # SerpApi: 1 = nonstop only
+        assert p["include_airlines"] == "WN"
+
+    @pytest.mark.parametrize("max_stops,serp", [(None, "0"), (0, "1"), (1, "2"), (2, "3")])
+    def test_stop_limits_map_to_serpapi_codes(self, max_stops, serp):
+        assert sources.serpapi_params(cash_lookup(maxStops=max_stops), "K")["stops"] == serp
+
+
+SERP_BODY = {
+    "best_flights": [{
+        "price": 640,
+        "flights": [
+            {"departure_airport": {"id": "DEN", "time": "2027-04-10 16:00"},
+             "arrival_airport": {"id": "JFK", "time": "2027-04-10 21:30"},
+             "duration": 210, "airline": "Delta", "flight_number": "DL 1234"},
+            {"departure_airport": {"id": "JFK", "time": "2027-04-10 23:00"},
+             "arrival_airport": {"id": "MAN", "time": "2027-04-11 11:00"},
+             "duration": 420, "airline": "Delta", "flight_number": "DL 40"},
+        ],
+    }],
+    "other_flights": [{"flights": [], "price": 500}, {"price": None, "flights": [{}]}],
+}
+
+
+class TestSerpApiResults:
+    def test_converts_best_and_other_flights(self):
+        [o] = sources.normalize_serpapi(SERP_BODY)
+        assert o["price"] == 640 and o["airlines"] == ["Delta"]
+        assert o["segments"][0] == {"from": "DEN", "to": "JFK", "dep": "2027-04-10T16:00", "arr": "2027-04-10T21:30",
+                                    "durationMin": 210, "airline": "DL", "flightNo": "1234"}
+        assert o["segments"][1]["flightNo"] == "40"
+
+    def opener(self, body):
+        return lambda url, timeout: io.BytesIO(json.dumps(body).encode())
+
+    def test_fetch_parses_a_good_response(self):
+        assert len(sources.fetch_serpapi(cash_lookup(), "K", opener=self.opener(SERP_BODY))) == 1
+
+    def test_no_results_message_is_an_empty_answer_not_an_error(self):
+        body = {"error": "Google Flights hasn't returned any results for this query."}
+        assert sources.fetch_serpapi(sw_lookup(), "K", opener=self.opener(body)) == []
+
+    def test_other_errors_are_failures(self):
+        with pytest.raises(sources.Blocked, match="Invalid API key"):
+            sources.fetch_serpapi(sw_lookup(), "K", opener=self.opener({"error": "Invalid API key."}))
+
+    def test_network_errors_are_failures(self):
+        def broken(url, timeout):
+            raise OSError("connection reset")
+        with pytest.raises(sources.Blocked, match="connection reset"):
+            sources.fetch_serpapi(sw_lookup(), "K", opener=broken)

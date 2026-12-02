@@ -1,0 +1,34 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "flights",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "preview_urls": false,
+  // cgividen20@gmail.com, the same account as givisnap. Deploy with the npm
+  // scripts, which use ../.wrangler-auth instead of the machine's global login.
+  "account_id": "2dcd8a72fa87f50c27b19bb8e5d05993",
+  "workers_dev": true,
+  "assets": {
+    "directory": "public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "flights",
+      // Filled in after `npm run cf -- d1 create flights`.
+      "database_id": "2552421d-8f93-4c80-9d08-e8a359a1d4cb",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "ACCESS_TEAM_DOMAIN": "flat-surf-eea3.cloudflareaccess.com",
+    "ACCESS_AUD": "28167f000b091e6482bb36f207d49f14d9f941fb8539ee08025d226a94ac3327",
+    "VAPID_PUBLIC_KEY": "BIDcatsk_k8RtdCWtn9F2uTDEm8UWRWHXJwKQSNF6IaDgw-bPhWJtXANXMs_eiYyE8gj_RxH-f8OdxZ-jZJvHN4",
+    "VAPID_CONTACT": "mailto:cgividen20@gmail.com"
+  }
+  // Secrets (npm run cf -- secret put NAME): SCRAPER_TOKEN, VAPID_PRIVATE_KEY,
+  // ALLOWED_EMAILS (comma-separated; a secret so the public repo has no family addresses)
+}
