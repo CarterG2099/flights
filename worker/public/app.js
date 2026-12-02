@@ -1,8 +1,22 @@
+import { picker } from './picker.js';
 import { day, duration, esc, eta, money, needsHomeScreen, searchBody, standbyLines, vapidKeyBytes } from './ui.js';
 
 const app = document.getElementById('app');
 let me = null;
 let poll = null;
+let places = null;
+
+/** Every airport and place for the pickers; fetched once, the first time the form opens. */
+function placesData() {
+  places ??= fetch('/airports.json', { credentials: 'same-origin' }).then((r) => {
+    if (!r.ok) throw new Error(`Couldn't load the airport list (${r.status})`);
+    return r.json();
+  });
+  places.catch(() => (places = null));
+  return places;
+}
+
+const QUICK_PLACES = ['anywhere', 'continent:EU', 'continent:SA', 'continent:NA', 'continent:AS', 'continent:OC', 'continent:AF'];
 
 async function api(path, init = {}) {
   const res = await fetch(path, {
@@ -84,7 +98,8 @@ async function renderList() {
 
 // ---------- new search ----------
 
-function renderForm() {
+async function renderForm() {
+  const data = await placesData();
   const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
   app.innerHTML = `
     <h1>New search</h1>
@@ -92,14 +107,12 @@ function renderForm() {
       <div class="field"><label>Name <span class="hint">optional</span></label><input type="text" name="name" placeholder="Spring break"></div>
 
       <fieldset><legend>Where</legend>
-        <div class="field"><label>From <span class="hint">airports you'd buy a ticket from, e.g. SLC, PVU, BOI</span></label>
-          <input type="text" name="origins" value="SLC" autocapitalize="characters"></div>
-        <div class="field"><label>To <span class="hint">specific airports, any you'd be happy landing at</span></label>
-          <input type="text" name="destinations" placeholder="MAN, LHR, DUB" autocapitalize="characters"></div>
-        <div class="field"><label>…or anywhere in</label>
-          <div class="checks">
-            ${me.regions.map((r) => `<label class="chip"><input type="checkbox" name="regions" value="${r.key}"> ${esc(r.label)}</label>`).join('')}
-            <label class="chip"><input type="checkbox" name="regions" value="anywhere"> Anywhere</label>
+        <div class="field"><label>From <span class="hint">airports you'd buy a ticket from, or a whole state or country</span></label>
+          <div id="from"></div></div>
+        <div class="field"><label>To <span class="hint">airports, states, countries, continents, mixed any way</span></label>
+          <div id="to"></div>
+          <div class="checks quick">
+            ${QUICK_PLACES.map((k) => `<button type="button" class="chip" data-place="${k}">+ ${esc(data.places[k].name)}</button>`).join('')}
           </div></div>
       </fieldset>
 
@@ -125,9 +138,8 @@ function renderForm() {
       <fieldset><legend>Buddy pass</legend>
         <label class="toggle"><input type="checkbox" name="buddyPass" checked> Also try flying Southwest standby to a bigger airport first</label>
         <div id="buddy-fields" class="grid">
-          <div class="field"><label>Home</label><input type="text" name="home" value="SLC" autocapitalize="characters"></div>
-          <div class="field" style="grid-column: span 2"><label>Southwest cities to try</label>
-            <input type="text" name="hubs" value="${me.defaultHubs.join(', ')}" autocapitalize="characters"></div>
+          <div class="field"><label>Home</label><div id="home"></div></div>
+          <div class="field" style="grid-column: span 2"><label>Southwest cities to try</label><div id="hubs"></div></div>
         </div>
       </fieldset>
 
@@ -143,11 +155,25 @@ function renderForm() {
     </form>`;
 
   const form = document.getElementById('f');
+  const changed = () => form.dispatchEvent(new Event('input'));
+  const pick = (id, opts) => picker(document.getElementById(id), { data, onChange: changed, ...opts });
+  const from = pick('from', { picks: ['SLC'], placeholder: 'Type an airport, city, state, or country' });
+  const to = pick('to', { placeholder: 'Type a city, airport, state, country, or continent' });
+  const home = pick('home', { picks: ['SLC'], places: false, max: 1, placeholder: 'Airport' });
+  const hubs = pick('hubs', { picks: me.defaultHubs, places: false, placeholder: 'Add a city' });
+  form.querySelector('.quick').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-place]');
+    if (b) to.add(b.dataset.place);
+  });
+
   const values = () => {
     const fd = new FormData(form);
     return searchBody({
       ...Object.fromEntries(fd),
-      regions: fd.getAll('regions'),
+      origins: from.value,
+      destinations: to.value,
+      home: home.value,
+      hubs: hubs.value,
       buddyPass: fd.has('buddyPass'),
       watch: fd.has('watch'),
     });
@@ -266,7 +292,7 @@ function route() {
   clearTimeout(poll);
   const hash = location.hash || '#/';
   const m = hash.match(/^#\/search\/([0-9a-f-]{36})$/);
-  const go = m ? renderSearch(m[1]) : hash === '#/new' ? Promise.resolve(renderForm()) : renderList();
+  const go = m ? renderSearch(m[1]) : hash === '#/new' ? renderForm() : renderList();
   go.catch(showError);
 }
 

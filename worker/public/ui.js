@@ -26,23 +26,20 @@ export function clock(localDateTime) {
   return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')}${suffix}`;
 }
 
-export function airports(text) {
-  return String(text || '')
-    .split(/[\s,]+/)
-    .map((s) => s.trim().toUpperCase())
-    .filter(Boolean);
-}
-
 const num = (v) => (v === '' || v === null || v === undefined ? null : Number(v));
 
-/** The form's values (strings and checkboxes) to the body POST /api/searches expects. */
+const list = (v) => (Array.isArray(v) ? [...v] : []);
+
+/**
+ * The form's values to the body POST /api/searches expects. Fields from a
+ * picker (origins, destinations, home, hubs) arrive as lists of picks.
+ */
 export function searchBody(f) {
   const rt = f.tripType !== 'ow';
   return {
     name: f.name.trim(),
-    origins: airports(f.origins),
-    destinations: airports(f.destinations),
-    regions: f.regions,
+    origins: list(f.origins),
+    destinations: list(f.destinations),
     departDate: f.departDate,
     flexDays: Number(f.flexDays || 0),
     tripType: rt ? 'rt' : 'ow',
@@ -51,8 +48,8 @@ export function searchBody(f) {
     maxHours: num(f.maxHours),
     travelers: Number(f.travelers || 1),
     buddyPass: Boolean(f.buddyPass),
-    home: airports(f.home)[0] || 'SLC',
-    hubs: airports(f.hubs),
+    home: list(f.home)[0] || 'SLC',
+    hubs: list(f.hubs),
     watch: Boolean(f.watch),
     targetPrice: f.watch ? num(f.targetPrice) : null,
   };

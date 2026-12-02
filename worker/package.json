@@ -5,7 +5,7 @@
   "description": "Family flight finder: site, API, and push alerts.",
   "type": "module",
   "scripts": {
-    "dev": "XDG_CONFIG_HOME=\"$(cd .. && pwd)/.wrangler-auth\" wrangler dev",
+    "dev": "XDG_CONFIG_HOME=\"$(cd .. && pwd)/.wrangler-auth\" wrangler dev --local-upstream localhost:8787",
     "deploy": "XDG_CONFIG_HOME=\"$(cd .. && pwd)/.wrangler-auth\" wrangler deploy",
     "cf": "XDG_CONFIG_HOME=\"$(cd .. && pwd)/.wrangler-auth\" wrangler",
     "cf:login": "XDG_CONFIG_HOME=\"$(cd .. && pwd)/.wrangler-auth\" wrangler login",

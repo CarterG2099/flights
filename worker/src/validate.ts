@@ -1,5 +1,6 @@
-import { ANYWHERE, DEFAULT_HUBS, MAX_LOOKUPS_PER_SEARCH, REGIONS } from './config';
-import { destinationsFor, phase1 } from './plan';
+import { DEFAULT_HUBS, MAX_LOOKUPS_PER_SEARCH } from './config';
+import { phase1 } from './plan';
+import { expand, normalizePick, pickName } from './places';
 import type { SearchParams } from './types';
 
 const AIRPORT = /^[A-Z]{3}$/;
@@ -10,9 +11,23 @@ export type Parsed = { ok: true; params: SearchParams } | { ok: false; error: st
 function airports(v: unknown, field: string): string[] | string {
   if (v === undefined) return [];
   if (!Array.isArray(v)) return `${field} must be a list of airport codes`;
-  const out = v.map((x) => String(x).trim().toUpperCase()).filter(Boolean);
-  const bad = out.find((x) => !AIRPORT.test(x));
-  return bad ? `${bad} is not a 3-letter airport code` : out;
+  const typed = v.map((x) => String(x).trim()).filter(Boolean);
+  const bad = typed.find((x) => !AIRPORT.test(x.toUpperCase()));
+  return bad ? `${bad} is not a 3-letter airport code` : typed.map((x) => x.toUpperCase());
+}
+
+/** From and To: airport codes and places, mixed. */
+function picks(v: unknown, field: string): string[] | string {
+  if (v === undefined) return [];
+  if (!Array.isArray(v)) return `${field} must be a list of airports or places`;
+  const out: string[] = [];
+  for (const x of v) {
+    if (String(x).trim() === '') continue;
+    const pick = normalizePick(x);
+    if (pick === null) return `${String(x).trim()} isn't an airport code or a place we know`;
+    if (!out.includes(pick)) out.push(pick);
+  }
+  return out;
 }
 
 function intIn(v: unknown, min: number, max: number): number | null {
@@ -25,19 +40,15 @@ export function parseSearch(body: unknown, today: string): Parsed {
   if (typeof body !== 'object' || body === null) return { ok: false, error: 'Expected a JSON object' };
   const b = body as Record<string, unknown>;
 
-  const origins = airports(b.origins, 'From');
-  if (typeof origins === 'string') return { ok: false, error: origins };
-  const destinations = airports(b.destinations, 'To');
-  if (typeof destinations === 'string') return { ok: false, error: destinations };
+  const originPicks = picks(b.origins, 'From');
+  if (typeof originPicks === 'string') return { ok: false, error: originPicks };
+  const destinationPicks = picks(b.destinations, 'To');
+  if (typeof destinationPicks === 'string') return { ok: false, error: destinationPicks };
   const hubs = b.hubs === undefined ? DEFAULT_HUBS : airports(b.hubs, 'Buddy-pass cities');
   if (typeof hubs === 'string') return { ok: false, error: hubs };
 
   const home = String(b.home ?? 'SLC').trim().toUpperCase();
   if (!AIRPORT.test(home)) return { ok: false, error: 'Home must be a 3-letter airport code' };
-
-  const regions = Array.isArray(b.regions) ? b.regions.map(String) : [];
-  const unknown = regions.find((r) => r !== ANYWHERE && !(r in REGIONS));
-  if (unknown) return { ok: false, error: `Unknown region ${unknown}` };
 
   const departDate = String(b.departDate ?? '');
   if (!DATE.test(departDate) || Number.isNaN(Date.parse(departDate))) return { ok: false, error: 'Pick a departure date' };
@@ -58,14 +69,15 @@ export function parseSearch(body: unknown, today: string): Parsed {
   if (Number.isNaN(targetPrice)) return { ok: false, error: 'Target price must be a whole dollar amount' };
 
   const buddyPass = b.buddyPass === true;
-  if (origins.length === 0 && !buddyPass) return { ok: false, error: 'Add at least one airport to fly from' };
+  if (originPicks.length === 0 && !buddyPass) return { ok: false, error: 'Add at least one airport to fly from' };
 
   const params: SearchParams = {
     name: String(b.name ?? '').trim().slice(0, 80),
     home,
-    origins,
-    destinations,
-    regions,
+    originPicks,
+    destinationPicks,
+    origins: expand(originPicks),
+    destinations: expand(destinationPicks),
     hubs,
     departDate,
     flexDays,
@@ -78,12 +90,12 @@ export function parseSearch(body: unknown, today: string): Parsed {
     targetPrice,
     watch: b.watch === true,
   };
-  if (destinationsFor(params).length === 0) return { ok: false, error: 'Add a destination airport or region' };
+  if (params.destinations.length === 0) return { ok: false, error: 'Add a destination airport or place' };
   if (!params.name) params.name = defaultName(params);
 
   const size = estimate(params, today);
   if (size > MAX_LOOKUPS_PER_SEARCH) {
-    return { ok: false, error: `That search needs about ${size} lookups; the limit is ${MAX_LOOKUPS_PER_SEARCH}. Drop some cities or regions.` };
+    return { ok: false, error: `That search needs about ${size} lookups; the limit is ${MAX_LOOKUPS_PER_SEARCH}. Drop some airports or places.` };
   }
   return { ok: true, params };
 }
@@ -94,6 +106,7 @@ export function estimate(p: SearchParams, today: string): number {
 }
 
 function defaultName(p: SearchParams): string {
-  const to = [...p.regions.map((r) => (r === ANYWHERE ? 'Anywhere' : REGIONS[r]!.label)), ...p.destinations];
-  return `${p.origins[0] ?? p.home} to ${to.slice(0, 3).join(', ')}${to.length > 3 ? '…' : ''}`;
+  const to = p.destinationPicks.map(pickName);
+  const from = p.originPicks[0] ? pickName(p.originPicks[0]) : p.home;
+  return `${from} to ${to.slice(0, 3).join(', ')}${to.length > 3 ? '…' : ''}`;
 }

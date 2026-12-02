@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { REGIONS } from '../src/config';
-import { activeHubs, addDays, cashLookup, destinationsFor, lookupKey, phase1, phase2, southwestLookup } from '../src/plan';
+import { activeHubs, addDays, cashLookup, lookupKey, phase1, phase2, southwestLookup } from '../src/plan';
 import type { FareOption } from '../src/types';
 import { nonstop, params } from './fixtures';
 
@@ -20,19 +19,7 @@ describe('dates and keys', () => {
   });
 });
 
-describe('destinations and hubs', () => {
-  it('merges airports and regions without duplicates', () => {
-    const d = destinationsFor(params({ destinations: ['man', 'LHR'], regions: ['europe'] }));
-    expect(d.filter((x) => x === 'LHR')).toHaveLength(1);
-    expect(d).toContain('MAN');
-    expect(d).toHaveLength(REGIONS.europe!.airports.length);
-  });
-
-  it('expands anywhere to every region', () => {
-    const all = Object.values(REGIONS).reduce((n, r) => n + r.airports.length, 0);
-    expect(destinationsFor(params({ destinations: [], regions: ['anywhere'] }))).toHaveLength(all);
-  });
-
+describe('hubs', () => {
   it('uses no hubs when buddy passes are off, and never home as a hub', () => {
     expect(activeHubs(params({ buddyPass: false }))).toEqual([]);
     expect(activeHubs(params({ hubs: ['SLC', 'DEN'] }))).toEqual(['DEN']);

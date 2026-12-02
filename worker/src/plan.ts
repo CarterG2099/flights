@@ -1,4 +1,4 @@
-import { ANYWHERE, REFINE_TOP_ROUTES, REGIONS, SOUTHWEST } from './config';
+import { REFINE_TOP_ROUTES, SOUTHWEST } from './config';
 import { passes } from './fares';
 import type { FareOption, Lookup, SearchParams } from './types';
 
@@ -10,12 +10,6 @@ export function addDays(date: string, n: number): string {
   const d = new Date(`${date}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + n);
   return d.toISOString().slice(0, 10);
-}
-
-export function destinationsFor(p: SearchParams): string[] {
-  const regionKeys = p.regions.includes(ANYWHERE) ? Object.keys(REGIONS) : p.regions;
-  const fromRegions = regionKeys.flatMap((r) => REGIONS[r]?.airports ?? []);
-  return unique([...p.destinations, ...fromRegions]);
 }
 
 /** Hubs only count when buddy passes are on, and home is never its own hub. */
@@ -45,7 +39,7 @@ export function phase1(p: SearchParams, today: string): Lookup[] {
   if (p.departDate < today) return [];
   const out: Lookup[] = [];
   for (const from of cashOrigins(p)) {
-    for (const to of destinationsFor(p)) {
+    for (const to of p.destinations) {
       if (from !== to) out.push(cashLookup(p, from, to, p.departDate));
     }
   }

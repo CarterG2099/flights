@@ -30,9 +30,8 @@ describe('formatting', () => {
 describe('searchBody', () => {
   const form = {
     name: '  Spring  ',
-    origins: 'slc, pvu boi',
-    destinations: '',
-    regions: ['europe'],
+    origins: ['SLC', 'state:US-ID', 'continent:EU'],
+    destinations: ['anywhere'],
     departDate: '2027-04-10',
     flexDays: '2',
     tripType: 'rt',
@@ -41,8 +40,8 @@ describe('searchBody', () => {
     maxHours: '18',
     travelers: '2',
     buddyPass: true,
-    home: 'slc',
-    hubs: 'DEN,LAX',
+    home: ['SLC'],
+    hubs: ['DEN', 'LAX'],
     watch: false,
     targetPrice: '500',
   };
@@ -50,9 +49,8 @@ describe('searchBody', () => {
   it('turns form text into the API body', () => {
     expect(ui.searchBody(form)).toEqual({
       name: 'Spring',
-      origins: ['SLC', 'PVU', 'BOI'],
-      destinations: [],
-      regions: ['europe'],
+      origins: ['SLC', 'state:US-ID', 'continent:EU'],
+      destinations: ['anywhere'],
       departDate: '2027-04-10',
       flexDays: 2,
       tripType: 'rt',
@@ -72,6 +70,17 @@ describe('searchBody', () => {
     const b = ui.searchBody({ ...form, tripType: 'ow', watch: true });
     expect(b.nights).toBeNull();
     expect(b.targetPrice).toBe(500);
+  });
+
+  it('sends empty lists and SLC home when the pickers are empty', () => {
+    const b = ui.searchBody({ ...form, origins: [], destinations: undefined, home: [], hubs: [] });
+    expect([b.origins, b.destinations, b.home, b.hubs]).toEqual([[], [], 'SLC', []]);
+  });
+
+  it('copies the picker lists rather than sharing them', () => {
+    const origins = ['SLC'];
+    ui.searchBody({ ...form, origins }).origins.push('BOI');
+    expect(origins).toEqual(['SLC']);
   });
 
   it('keeps "nonstop only" as 0 rather than treating it as empty', () => {

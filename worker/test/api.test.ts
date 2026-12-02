@@ -82,12 +82,12 @@ describe('searches', () => {
   it('explains what is wrong with a bad search', async () => {
     const res = await call('/api/searches', { method: 'POST', as: CARTER, body: JSON.stringify({ ...search, origins: ['SALT'] }) });
     expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({ error: 'SALT is not a 3-letter airport code' });
+    expect(await res.json()).toEqual({ error: "SALT isn't an airport code or a place we know" });
   });
 
   it('estimates how many lookups a search needs', async () => {
-    const res = await call('/api/estimate', { method: 'POST', as: CARTER, body: JSON.stringify({ ...search, regions: ['europe'] }) });
-    expect(await res.json()).toEqual({ lookups: 25 });
+    const res = await call('/api/estimate', { method: 'POST', as: CARTER, body: JSON.stringify({ ...search, destinations: ['anywhere'] }) });
+    expect(await res.json()).toEqual({ lookups: 73 });
   });
 
   it('creates, lists, shows, and lets only the owner delete', async () => {

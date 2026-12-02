@@ -76,7 +76,7 @@ DEV_USER_EMAIL=cgividen20@gmail.com
 SCRAPER_TOKEN=local-dev-token
 EOF
 npx wrangler d1 migrations apply flights --local
-npx wrangler dev        # http://localhost:8787
+npm run dev             # http://localhost:8787
 ```
 
 `DEV_USER_EMAIL` stands in for the Access login. The Worker only honors it
@@ -142,9 +142,13 @@ All `npm run cf…` commands use the project's own Cloudflare login in
   pages or blocks GitHub's IPs, runs fall back to SerpApi until its monthly
   budget runs out, then lookups fail and are retried. A run stops after two
   blocks in a row.
-- A big region search takes an hour or more: lookups are spaced 2–5 seconds
-  apart so Google doesn't notice. The form shows an estimate before you
-  search, and refuses anything over 1,500 lookups.
+- A continent search takes hours: it checks every major airport there (Europe
+  has 252), and lookups are spaced 2–5 seconds apart so Google doesn't
+  notice. The form shows an estimate before you search, and refuses anything
+  over 4,000 lookups.
+- The airport picker's list is `worker/public/airports.json`, built from
+  [OurAirports](https://ourairports.com/data/) (public domain) by
+  `worker/scripts/airports.mjs`; its header says how to rebuild it.
 - Default buddy-pass cities are DEN, LAX, LAS, PHX, SFO, SEA, ORD, ATL. The
   app drops any city Southwest doesn't fly nonstop from home on that day.
 - Prices are per person for 1 adult, multiplied by travelers. Google

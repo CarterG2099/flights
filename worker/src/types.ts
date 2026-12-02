@@ -4,10 +4,14 @@ export interface SearchParams {
   name: string;
   /** Where buddy-pass trips start and end. */
   home: string;
-  /** Airports you'd buy a ticket from directly (drive there, or live there). */
+  /** What was picked for From: airport codes and place keys like "state:US-UT". */
+  originPicks: string[];
+  /** What was picked for To: airport codes, place keys, or "anywhere". */
+  destinationPicks: string[];
+  /** Airports you'd buy a ticket from directly: originPicks expanded. */
   origins: string[];
+  /** destinationPicks expanded. */
   destinations: string[];
-  regions: string[];
   /** Southwest cities to try flying standby to before the paid flight. */
   hubs: string[];
   departDate: string;

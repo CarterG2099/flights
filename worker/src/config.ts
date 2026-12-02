@@ -1,38 +1,4 @@
 /**
- * Gateway airports per region. A region search checks every one of these, so
- * each list is the airports with real long-haul service, not every airport.
- */
-export const REGIONS: Record<string, { label: string; airports: string[] }> = {
-  europe: {
-    label: 'Europe',
-    airports: [
-      'LHR', 'LGW', 'MAN', 'EDI', 'DUB', 'CDG', 'AMS', 'BRU', 'FRA', 'MUC', 'ZRH',
-      'MAD', 'BCN', 'LIS', 'FCO', 'MXP', 'VCE', 'ATH', 'CPH', 'ARN', 'OSL', 'KEF',
-      'PRG', 'VIE', 'BUD',
-    ],
-  },
-  'south-america': {
-    label: 'South America',
-    airports: ['BOG', 'MDE', 'CTG', 'LIM', 'CUZ', 'UIO', 'GYE', 'SCL', 'EZE', 'GRU', 'GIG', 'MVD'],
-  },
-  'latin-america': {
-    label: 'Mexico, Central America & Caribbean',
-    airports: ['CUN', 'SJD', 'PVR', 'MEX', 'GDL', 'SJO', 'LIR', 'PTY', 'BZE', 'GUA', 'SJU', 'PUJ', 'MBJ', 'NAS', 'AUA'],
-  },
-  asia: {
-    label: 'Asia',
-    airports: ['NRT', 'HND', 'KIX', 'ICN', 'TPE', 'HKG', 'MNL', 'BKK', 'SGN', 'HAN', 'SIN', 'KUL', 'DPS'],
-  },
-  oceania: {
-    label: 'Australia & Pacific',
-    airports: ['SYD', 'MEL', 'BNE', 'AKL', 'NAN', 'PPT', 'HNL', 'OGG'],
-  },
-};
-
-/** "Anywhere" is every region above. */
-export const ANYWHERE = 'anywhere';
-
-/**
  * Big Southwest cities with plenty of onward flights. These are starting
  * suggestions only: the app checks Southwest's actual schedule from home and
  * drops a city with no Southwest flight that day.
@@ -61,8 +27,11 @@ export const CLAIM_TIMEOUT_MS = 30 * 60 * 1000;
 
 export const MAX_ATTEMPTS = 3;
 
-/** Refuse searches that would take the scraper most of a day. */
-export const MAX_LOOKUPS_PER_SEARCH = 1500;
+/**
+ * Refuse searches that would take the scraper most of a day. High enough for
+ * a whole continent with buddy pass on (Asia: 416 airports × 9 starting points).
+ */
+export const MAX_LOOKUPS_PER_SEARCH = 4000;
 
 /** SerpApi's free plan is 250 a month; leave headroom for manual testing. */
 export const SERPAPI_MONTHLY_CAP = 200;

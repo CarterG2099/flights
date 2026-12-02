@@ -22,9 +22,10 @@ export function params(over: Partial<SearchParams> = {}): SearchParams {
   return {
     name: 'Test',
     home: 'SLC',
+    originPicks: ['SLC'],
+    destinationPicks: ['MAN'],
     origins: ['SLC'],
     destinations: ['MAN'],
-    regions: [],
     hubs: ['DEN'],
     departDate: '2027-04-10',
     flexDays: 0,

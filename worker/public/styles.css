@@ -87,3 +87,22 @@ legend { font-weight: 700; padding: 0 6px; }
 .standby .warn { color: var(--warn); }
 progress { width: 100%; height: 10px; }
 .banner { background: color-mix(in srgb, var(--accent) 12%, var(--card)); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; margin-top: 12px; }
+
+.picker { position: relative; display: flex; flex-wrap: wrap; gap: 6px; align-items: center;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--card); padding: 6px; }
+.picker:focus-within { border-color: var(--brand); }
+.picker .picks { display: contents; }
+.picker input[type=text] { flex: 1 1 140px; min-width: 0; border: 0; padding: 6px; background: transparent; }
+.picker input[type=text]:focus { outline: none; }
+.pick { display: inline-flex; align-items: center; gap: 4px; background: var(--bg); border: 1px solid var(--line);
+  border-radius: 999px; padding: 3px 4px 3px 10px; font-size: .9rem; }
+.pick.place { border-color: var(--accent); }
+.pick button { background: transparent; color: var(--muted); border: 0; padding: 0 6px; font-size: 1.1rem; line-height: 1; }
+.suggest { position: absolute; left: 0; right: 0; top: 100%; z-index: 10; margin: 4px 0 0; padding: 4px 0; list-style: none;
+  background: var(--card); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 6px 20px rgba(0, 0, 0, .15);
+  max-height: 320px; overflow-y: auto; }
+.suggest li { padding: 8px 12px; cursor: pointer; }
+.suggest li .small { display: block; }
+.suggest li.active, .suggest li:hover { background: var(--bg); }
+.quick { margin-top: 8px; }
+.quick .chip { font: inherit; font-size: .85rem; color: var(--ink); cursor: pointer; }

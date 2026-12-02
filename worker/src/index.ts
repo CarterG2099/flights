@@ -1,5 +1,5 @@
 import { familyMember, isScraper } from './auth';
-import { REGIONS, DEFAULT_HUBS } from './config';
+import { DEFAULT_HUBS } from './config';
 import type { Env } from './env';
 import { parseSubscription, removeSubscription, saveSubscription, sendNotices } from './push';
 import {
@@ -57,8 +57,7 @@ export default {
     if (!me) return err(403, 'Not signed in as a family member');
 
     if (path === '/api/me' && req.method === 'GET') {
-      const regions = Object.entries(REGIONS).map(([key, r]) => ({ key, label: r.label, count: r.airports.length }));
-      return json({ email: me, vapidPublicKey: env.VAPID_PUBLIC_KEY, regions, defaultHubs: DEFAULT_HUBS });
+      return json({ email: me, vapidPublicKey: env.VAPID_PUBLIC_KEY, defaultHubs: DEFAULT_HUBS });
     }
 
     if (path === '/api/estimate' && req.method === 'POST') {
