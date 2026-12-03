@@ -57,9 +57,10 @@ class TestEmptyAnswers:
     def test_no_southwest_flight_that_day_is_a_real_answer(self):
         assert sources.accept_empty(sw_lookup(), []) == []
 
-    def test_no_fares_at_all_on_an_open_search_counts_as_a_failure(self):
-        with pytest.raises(sources.Blocked):
+    def test_no_fares_at_all_on_an_open_search_counts_as_a_failure_but_not_a_block(self):
+        with pytest.raises(sources.NoFares):
             sources.accept_empty(cash_lookup(), [])
+        assert not issubclass(sources.NoFares, sources.Blocked)
 
 
 class TestSerpApiRequest:

@@ -259,13 +259,14 @@ export async function ingest(db: D1Database, results: LookupResult[], serpapiCal
           .bind(JSON.stringify(r.options ?? []), r.source ?? null, now, r.key)
       : db
           .prepare(
-            `UPDATE lookups SET attempts = attempts + 1, claimed_at = NULL,
+            `UPDATE lookups SET attempts = attempts + 1, claimed_at = NULL, queued_at = ?,
                status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'queued' END,
                result = CASE WHEN attempts + 1 >= ? THEN '[]' ELSE result END,
                fetched_at = CASE WHEN attempts + 1 >= ? THEN ? ELSE fetched_at END
              WHERE key = ?`,
           )
-          .bind(MAX_ATTEMPTS, MAX_ATTEMPTS, MAX_ATTEMPTS, now, r.key),
+          // A retry waits behind everything else, so one stubborn lookup can't head every batch.
+          .bind(now, MAX_ATTEMPTS, MAX_ATTEMPTS, MAX_ATTEMPTS, now, r.key),
   );
   if (serpapiCalls > 0) {
     stmts.push(

@@ -97,6 +97,15 @@ describe('a search from start to finish', () => {
     expect((await getSearch(env.DB, id))!.status).toBe('done');
   });
 
+  it('sends a failed lookup to the back of the queue, so the next run starts on fresh ones', async () => {
+    await createSearch(env.DB, OWNER, params({ buddyPass: false, destinations: ['MAN', 'LHR', 'CDG'] }), T0);
+    const first = await claimWork(env.DB, 1, T0);
+    await ingest(env.DB, [{ key: first.lookups[0]!.key, ok: false }], 0, T0 + 1000);
+    const next = await claimWork(env.DB, 3, T0 + 2000);
+    expect(next.lookups.map((l) => l.key)).toHaveLength(3);
+    expect(next.lookups[2]!.key).toBe(first.lookups[0]!.key);
+  });
+
   it('hands a claimed lookup out again only after the claim times out', async () => {
     await createSearch(env.DB, OWNER, params({ buddyPass: false }), T0);
     expect((await claimWork(env.DB, 500, T0)).lookups).toHaveLength(1);

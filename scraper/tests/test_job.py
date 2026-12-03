@@ -107,6 +107,37 @@ def test_lookups_that_break_the_parser_fail_alone_instead_of_ending_the_run():
     assert any("k1" in m and "ValueError" in m for m in logged)
 
 
+def test_routes_with_no_flights_neither_stop_the_run_nor_spend_serpapi():
+    # A continent search has plenty of airport pairs nobody flies between.
+    api = FakeApi(5)
+    answers = iter([sources.NoFares("none"), sources.NoFares("none"), sources.NoFares("none"), OPTION, sources.Blocked("429")])
+
+    def scrape(lookup):
+        r = next(answers)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    summary = run(api, scrape=scrape)
+    assert [r["ok"] for r in api.all_results()] == [False, False, False, True, True]
+    assert [r.get("source") for r in api.all_results()][-1] == "serpapi"
+    assert summary == {"claimed": 5, "scraper": 1, "serpapi": 1, "failed": 3, "stopped": None}
+    assert api.serpapi_calls() == 1
+
+
+def test_a_route_with_no_flights_resets_the_block_streak():
+    api = FakeApi(4)
+    answers = iter([sources.Blocked("429"), sources.NoFares("none"), sources.Blocked("429"), OPTION])
+
+    def scrape(lookup):
+        r = next(answers)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    assert run(api, scrape=scrape, serpapi=None)["stopped"] is None
+
+
 def test_stops_when_google_blocks_twice_in_a_row():
     api = FakeApi(10)
     summary = run(api, scrape=blocked, serpapi=None)

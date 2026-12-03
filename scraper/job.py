@@ -80,6 +80,11 @@ def run(api, scrape, serpapi, *, clock=time.monotonic, sleep=time.sleep, log=pri
             pending.append({"key": key, "ok": True, "source": "scraper", "options": scrape(lookup)})
             summary["scraper"] += 1
             blocks_in_a_row = 0
+        except sources.NoFares as e:
+            log(f"{key}: {e}")
+            summary["failed"] += 1
+            pending.append({"key": key, "ok": False})
+            blocks_in_a_row = 0
         except sources.Blocked as scrape_err:
             blocks_in_a_row += 1
             result = {"key": key, "ok": False}

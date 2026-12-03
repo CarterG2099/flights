@@ -16,6 +16,11 @@ class Blocked(Exception):
     """The source refused or failed the request, as opposed to finding no flights."""
 
 
+class NoFares(Exception):
+    """The source answered but listed no fares. Worth a retry, but not a sign of being blocked:
+    a continent search asks about plenty of airport pairs nobody flies between."""
+
+
 def _hhmm(date, time):
     # Google drops trailing zeros and leaves a zero hour empty: 7:00 is [7], 0:30 is [None, 30].
     y, m, d = date
@@ -76,9 +81,9 @@ def fetch_scraper(lookup):
 
 def accept_empty(lookup, options):
     """No Southwest flight on a route that day is a real answer. No fares at all between two
-    airports almost never is, so that counts as a failure worth retrying elsewhere."""
+    airports is often real too, but can be a bad page, so it counts as a failure to retry later."""
     if not options and not lookup["airline"]:
-        raise Blocked("no fares returned for an open search")
+        raise NoFares("no fares returned for an open search")
     return options
 
 
