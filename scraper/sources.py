@@ -17,8 +17,10 @@ class Blocked(Exception):
 
 
 def _hhmm(date, time):
+    # Google drops trailing zeros and leaves a zero hour empty: 7:00 is [7], 0:30 is [None, 30].
     y, m, d = date
-    hh, mm = time
+    hh, mm = (list(time or []) + [None, None])[:2]
+    hh, mm = hh or 0, mm or 0
     return f"{y:04d}-{m:02d}-{d:02d}T{hh:02d}:{mm:02d}"
 
 

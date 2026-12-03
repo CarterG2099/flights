@@ -96,6 +96,10 @@ def run(api, scrape, serpapi, *, clock=time.monotonic, sleep=time.sleep, log=pri
             if not result["ok"]:
                 summary["failed"] += 1
             pending.append(result)
+        except Exception as e:  # a reply we can't read; skipping it beats losing the rest of the batch
+            log(f"{key}: {type(e).__name__}: {e}")
+            summary["failed"] += 1
+            pending.append({"key": key, "ok": False})
         if len(pending) >= POST_EVERY:
             flush()
         if i < len(lookups) - 1:

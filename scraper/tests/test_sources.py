@@ -38,6 +38,16 @@ class TestScraperResults:
                           "durationMin": 535, "airline": "DL", "flightNo": "40"}],
         }]
 
+    def test_reads_times_google_shortens(self):
+        # Google leaves off zero minutes, and leaves the hour empty just after midnight.
+        seg = scraped_seg("SLC", "LIM", ((2027, 5, 8), [7]), ((2027, 5, 9), [None, 30]), 600)
+        late = scraped_seg("LIM", "CUZ", ((2027, 5, 9), []), ((2027, 5, 9), None), 80)
+        out = sources.normalize_scraper([scraped(900, [seg, late])])
+        assert [(s["dep"], s["arr"]) for s in out[0]["segments"]] == [
+            ("2027-05-08T07:00", "2027-05-09T00:30"),
+            ("2027-05-09T00:00", "2027-05-09T00:00"),
+        ]
+
     def test_drops_results_without_a_price_or_flights(self):
         seg = scraped_seg("A", "B", ((2027, 1, 1), (1, 0)), ((2027, 1, 1), (2, 0)), 60)
         assert sources.normalize_scraper([scraped(0, [seg]), scraped(None, [seg]), scraped(100, [])]) == []

@@ -89,6 +89,24 @@ def test_works_without_a_serpapi_key():
     assert api.all_results() == [{"key": "k0", "ok": False}]
 
 
+def test_lookups_that_break_the_parser_fail_alone_instead_of_ending_the_run():
+    api = FakeApi(4)
+    logged = []
+
+    def breaks_on_second(lookup):
+        if lookup["key"] == "k1":
+            raise ValueError("not enough values to unpack")
+        if lookup["key"] == "k2":
+            raise TypeError("'NoneType' object is not subscriptable")
+        return OPTION
+
+    summary = job.run(api, breaks_on_second, ok, clock=lambda: 0, sleep=lambda s: None, log=logged.append)
+    assert [r["ok"] for r in api.all_results()] == [True, False, False, True]
+    assert summary == {"claimed": 4, "scraper": 2, "serpapi": 0, "failed": 2, "stopped": None}
+    assert api.serpapi_calls() == 0  # a bug on our side is not a block, so no SerpApi search is spent
+    assert any("k1" in m and "ValueError" in m for m in logged)
+
+
 def test_stops_when_google_blocks_twice_in_a_row():
     api = FakeApi(10)
     summary = run(api, scrape=blocked, serpapi=None)
