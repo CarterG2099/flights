@@ -6,6 +6,7 @@ For a round trip the price is the whole round trip and the segments are the outb
 """
 
 import json
+import re
 import urllib.parse
 import urllib.request
 
@@ -55,8 +56,12 @@ def normalize_scraper(flights):
 
 
 def fetch_scraper(lookup):
-    """Free path. Raises Blocked on any failure, including an empty answer where one makes no sense."""
-    from fast_flights import FlightQuery, Passengers, create_query, get_flights
+    """Free path. Raises Blocked when Google refuses or sends a page we can't read, NoFares when it
+    lists no fares."""
+    # These two calls are what fast_flights.get_flights does for a one-way or round-trip search;
+    # making them separately keeps the page, so a failure can say what Google actually sent.
+    from fast_flights import FlightQuery, Passengers, create_query
+    from fast_flights import fetcher, parser
 
     airlines = [lookup["airline"]] if lookup["airline"] else None
     legs = [FlightQuery(date=lookup["date"], from_airport=lookup["from"], to_airport=lookup["to"],
@@ -73,10 +78,25 @@ def fetch_scraper(lookup):
         currency="USD",
     )
     try:
-        found = get_flights(query)
+        html = fetcher.fetch_flights_html(query)
     except Exception as e:  # the library raises on blocks and HTTP errors
         raise Blocked(f"scraper: {type(e).__name__}: {e}") from e
+    try:
+        found = parser.parse(html)
+    except Exception as e:
+        raise Blocked(f"scraper: {type(e).__name__}: {e}; {page_hint(html)}") from e
     return accept_empty(lookup, normalize_scraper(found))
+
+
+def page_hint(html):
+    """A short look at a page the library couldn't read, for the run log."""
+    start = html.find("key: 'ds:1'")
+    if start < 0:
+        title = re.search(r"<title>(.*?)</title>", html, re.S)
+        return f"page is {len(html)} chars with no flight data, title {title.group(1).strip()[:100] if title else None!r}"
+    end = html.find("</script>", start)
+    block = html[start:end if end >= 0 else len(html)]
+    return f"flight data is {len(block)} chars: {block[:300]!r} ... {block[-200:]!r}"
 
 
 def accept_empty(lookup, options):

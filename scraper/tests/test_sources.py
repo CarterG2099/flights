@@ -63,6 +63,51 @@ class TestEmptyAnswers:
         assert not issubclass(sources.NoFares, sources.Blocked)
 
 
+class TestScraperPages:
+    """fetch_scraper with Google's page swapped for a canned one."""
+
+    @pytest.fixture
+    def page(self, monkeypatch):
+        import fast_flights.fetcher
+        box = {}
+        monkeypatch.setattr(fast_flights.fetcher, "fetch_flights_html", lambda q, **kw: box["html"])
+        return box
+
+    def test_an_unreadable_page_shows_its_data_block_in_the_error(self, page):
+        filler = ",".join(["null"] * 400)
+        page["html"] = ("<html><script class=\"ds:1\">AF_initDataCallback({key: 'ds:1', hash: '9', "
+                        f"data:[[null,[1,2]],0,\"tok\"],[{filler}]], sideChannel: {{\"a\":1,\"b\":2}}}});</script></html>")
+        with pytest.raises(sources.Blocked) as e:
+            sources.fetch_scraper(cash_lookup())
+        message = str(e.value)
+        assert "JSONDecodeError" in message
+        assert "data:[[null,[1,2]],0" in message  # how it starts
+        assert 'sideChannel: {"a":1,"b":2}' in message  # and how it ends
+        assert len(message) < 800  # without the whole page
+
+    def test_a_page_without_flight_data_shows_its_title_in_the_error(self, page):
+        page["html"] = "<html><head><title>Before you continue to Google</title></head><body>consent</body></html>"
+        with pytest.raises(sources.Blocked) as e:
+            sources.fetch_scraper(cash_lookup())
+        assert "Before you continue to Google" in str(e.value)
+
+    def test_a_failed_request_is_a_block(self, monkeypatch):
+        import fast_flights.fetcher
+
+        def refuse(q, **kw):
+            raise RuntimeError("429 Too Many Requests")
+        monkeypatch.setattr(fast_flights.fetcher, "fetch_flights_html", refuse)
+        with pytest.raises(sources.Blocked, match="429"):
+            sources.fetch_scraper(cash_lookup())
+
+    def test_a_readable_page_with_no_fares_is_no_fares(self, page, monkeypatch):
+        import fast_flights.parser
+        page["html"] = "<html></html>"
+        monkeypatch.setattr(fast_flights.parser, "parse", lambda html: [])
+        with pytest.raises(sources.NoFares):
+            sources.fetch_scraper(cash_lookup())
+
+
 class TestSerpApiRequest:
     def test_round_trip_with_any_stops(self):
         p = sources.serpapi_params(cash_lookup(), "KEY")
