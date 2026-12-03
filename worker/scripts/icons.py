@@ -1,4 +1,6 @@
-"""Draws the app icons (a white plane on navy) as PNGs with only the standard library.
+"""Draws the app icons (a white plane on navy) and the notification badge (the
+same plane, white on see-through, since Android draws a badge from its
+transparency alone) as PNGs with only the standard library.
 
     python3 scripts/icons.py public
 """
@@ -36,23 +38,37 @@ def rotate(poly, cx=0.5, cy=0.5):
     return [(cx + (x - cx) * c - (y - cy) * s, cy + (x - cx) * s + (y - cy) * c) for x, y in poly]
 
 
+def coverage(size, margin):
+    """How much of each pixel the plane covers, 0 to 1, row by row."""
+    poly = [(margin + x * (1 - 2 * margin), margin + y * (1 - 2 * margin)) for x, y in rotate(PLANE)]
+    return [[sum(inside((px + dx) / size, (py + dy) / size, poly) for dx in (0.25, 0.75) for dy in (0.25, 0.75)) / 4
+             for px in range(size)] for py in range(size)]
+
+
 def draw(size):
-    poly = [(0.14 + x * 0.72, 0.14 + y * 0.72) for x, y in rotate(PLANE)]  # keep inside the maskable safe zone
     rows = []
-    for py in range(size):
+    for line in coverage(size, 0.14):  # keep inside the maskable safe zone
         row = bytearray([0])
-        for px in range(size):
-            hits = sum(inside((px + dx) / size, (py + dy) / size, poly) for dx in (0.25, 0.75) for dy in (0.25, 0.75))
-            a = hits / 4
+        for a in line:
             row += bytes(round(NAVY[k] * (1 - a) + WHITE[k] * a) for k in range(3))
         rows.append(bytes(row))
     return png(size, b"".join(rows))
 
 
-def png(size, raw):
+def badge(size):
+    rows = []
+    for line in coverage(size, 0.02):  # a badge is tiny, so the plane fills it
+        row = bytearray([0])
+        for a in line:
+            row += bytes(WHITE) + bytes([round(255 * a)])
+        rows.append(bytes(row))
+    return png(size, b"".join(rows), alpha=True)
+
+
+def png(size, raw, alpha=False):
     def chunk(kind, data):
         return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 6 if alpha else 2, 0, 0, 0))
             + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
@@ -61,3 +77,5 @@ if __name__ == "__main__":
     for size in (180, 192, 512):
         with open(f"{out}/icon-{size}.png", "wb") as f:
             f.write(draw(size))
+    with open(f"{out}/badge-96.png", "wb") as f:
+        f.write(badge(96))
