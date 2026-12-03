@@ -7,6 +7,10 @@ export const DEFAULT_HUBS = ['DEN', 'LAX', 'LAS', 'PHX', 'SFO', 'SEA', 'ORD', 'A
 
 export const SOUTHWEST = 'WN';
 
+/** The GitHub repo and workflow the Worker starts to fetch fares. */
+export const SCRAPER_REPO = 'CarterG2099/flights';
+export const SCRAPER_WORKFLOW = 'scrape.yml';
+
 /**
  * Standby flight to a hub must land this long before the paid flight leaves.
  * Generous on purpose: missing one standby flight should still leave a later one.

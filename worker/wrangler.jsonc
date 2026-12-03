@@ -29,7 +29,10 @@
     "ACCESS_AUD": "28167f000b091e6482bb36f207d49f14d9f941fb8539ee08025d226a94ac3327",
     "VAPID_PUBLIC_KEY": "BIDcatsk_k8RtdCWtn9F2uTDEm8UWRWHXJwKQSNF6IaDgw-bPhWJtXANXMs_eiYyE8gj_RxH-f8OdxZ-jZJvHN4",
     "VAPID_CONTACT": "mailto:cgividen20@gmail.com"
-  }
+  },
   // Secrets (npm run cf -- secret put NAME): SCRAPER_TOKEN, VAPID_PRIVATE_KEY,
-  // ALLOWED_EMAILS (comma-separated; a secret so the public repo has no family addresses)
+  // ALLOWED_EMAILS (comma-separated; a secret so the public repo has no family addresses),
+  // GITHUB_TOKEN (fine-grained, Actions read/write on the flights repo only)
+  // Starts the scraper when there is work; GitHub's own schedule skips runs.
+  "triggers": { "crons": ["*/10 * * * *"] }
 }

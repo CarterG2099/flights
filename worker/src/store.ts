@@ -193,6 +193,18 @@ export async function deleteSearch(db: D1Database, id: string): Promise<void> {
  * Hands the scraper its next batch. Watches that are due are re-run first, so
  * their lookups join the queue in the same call.
  */
+/** Whether the scraper has anything to do: lookups waiting (or held by a run that died), or a watched search due again. */
+export async function hasWork(db: D1Database, now: number): Promise<boolean> {
+  const row = await db
+    .prepare(
+      `SELECT EXISTS (SELECT 1 FROM lookups WHERE status = 'queued' OR (status = 'claimed' AND claimed_at < ?))
+           OR EXISTS (SELECT 1 FROM searches WHERE status = 'done' AND json_extract(params, '$.watch') = 1 AND last_run_at < ?) AS work`,
+    )
+    .bind(now - CLAIM_TIMEOUT_MS, now - WATCH_INTERVAL_MS)
+    .first<{ work: number }>();
+  return row?.work === 1;
+}
+
 export async function claimWork(
   db: D1Database,
   limit: number,

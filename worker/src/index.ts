@@ -1,6 +1,7 @@
 import { familyMember, isScraper } from './auth';
 import { DEFAULT_HUBS } from './config';
 import type { Env } from './env';
+import { startScraper, tick } from './github';
 import { parseSubscription, removeSubscription, saveSubscription, sendNotices } from './push';
 import {
   claimWork,
@@ -29,6 +30,10 @@ async function body(req: Request): Promise<unknown> {
 }
 
 export default {
+  async scheduled(_event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    ctx.waitUntil(tick(env, Date.now()));
+  },
+
   async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
     const path = url.pathname;
@@ -86,6 +91,7 @@ export default {
       if (!parsed.ok) return err(400, parsed.error);
       const { id, notices } = await createSearch(env.DB, me, parsed.params, now);
       ctx.waitUntil(sendNotices(env, notices));
+      ctx.waitUntil(startScraper(env));
       return json({ id }, 201);
     }
 
@@ -96,6 +102,7 @@ export default {
       if (m[2] && req.method === 'POST') {
         if (s.status === 'running') return err(409, 'Already running');
         ctx.waitUntil(sendNotices(env, await startRun(env.DB, s.id, JSON.parse(s.params) as SearchParams, now)));
+        ctx.waitUntil(startScraper(env));
         return json({ id: s.id });
       }
       if (!m[2] && req.method === 'GET') {
