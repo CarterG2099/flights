@@ -84,6 +84,11 @@ def fetch_scraper(lookup):
     try:
         found = parser.parse(html)
     except Exception as e:
+        # Google sometimes answers a route it has no fares for with an error in place of the
+        # flight list (seen from GitHub's servers). That's an answer, not a refusal.
+        error = re.search(r"key: 'ds:1',\s*data:\[(\d+),null,\[\[\"type\.googleapis\.com/[\w.]+\.ErrorResponse\"", html)
+        if error:
+            raise NoFares(f"Google answered with error {error.group(1)}") from e
         raise Blocked(f"scraper: {type(e).__name__}: {e}; {page_hint(html)}") from e
     return accept_empty(lookup, normalize_scraper(found))
 

@@ -85,6 +85,14 @@ class TestScraperPages:
         assert 'sideChannel: {"a":1,"b":2}' in message  # and how it ends
         assert len(message) < 800  # without the whole page
 
+    def test_google_answering_with_an_error_response_is_no_fares_not_a_block(self, page):
+        # What GitHub's servers get for some routes Google has no fares on, as logged on 2026-12-03.
+        page["html"] = ("<html><script class=\"ds:1\">AF_initDataCallback({key: 'ds:1',  data:[13,null,"
+                        "[[\"type.googleapis.com/travel.frontend.flights.ErrorResponse\",[[null,[[1,2,3],null,null,"
+                        "null,null,[[0]]],0,\"x\",\"y\"],0]]]],errorHasStatus: true,});</script></html>")
+        with pytest.raises(sources.NoFares, match="error 13"):
+            sources.fetch_scraper(cash_lookup())
+
     def test_a_page_without_flight_data_shows_its_title_in_the_error(self, page):
         page["html"] = "<html><head><title>Before you continue to Google</title></head><body>consent</body></html>"
         with pytest.raises(sources.Blocked) as e:
