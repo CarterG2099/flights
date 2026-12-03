@@ -120,6 +120,8 @@ def test_routes_with_no_flights_neither_stop_the_run_nor_spend_serpapi():
 
     summary = run(api, scrape=scrape)
     assert [r["ok"] for r in api.all_results()] == [False, False, False, True, True]
+    # The Worker gives up on these sooner than on other failures.
+    assert [r.get("noFares") for r in api.all_results()] == [True, True, True, None, None]
     assert [r.get("source") for r in api.all_results()][-1] == "serpapi"
     assert summary == {"claimed": 5, "scraper": 1, "serpapi": 1, "failed": 3, "stopped": None}
     assert api.serpapi_calls() == 1

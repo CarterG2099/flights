@@ -35,6 +35,8 @@ export interface LookupResult {
   ok: boolean;
   source?: string;
   options?: FareOption[];
+  /** Failed because Google listed no fares, rather than refusing or erroring. */
+  noFares?: boolean;
 }
 
 const CHUNK = 50;
@@ -249,24 +251,49 @@ export async function claimWork(
 }
 
 /** Saves what the scraper found. A lookup that keeps failing is given up on so its searches can still finish. */
+/**
+ * SQL that is true when some lookup from `side` ('from' or 'to') of the lookup `ref`
+ * has come back with fares: trips at that airport are sold.
+ */
+function sells(side: 'from' | 'to', ref: string): string {
+  return `EXISTS (SELECT 1 FROM lookups d WHERE d.status = 'done' AND d.result <> '[]'
+            AND json_extract(d.params, '$.${side}') = json_extract(${ref}.params, '$.${side}'))`;
+}
+
+/**
+ * Whether an empty answer for this lookup looks like a hiccup: both its airports
+ * have fares on other routes, so Google ought to be able to price this one too.
+ */
+async function suspicious(db: D1Database, key: string): Promise<boolean> {
+  const row = await db
+    .prepare(`SELECT ${sells('from', 'l')} AND ${sells('to', 'l')} AS s FROM lookups l WHERE l.key = ?`)
+    .bind(key)
+    .first<{ s: number }>();
+  return row?.s === 1;
+}
+
+/**
+ * Puts back in the queue the empty answers that now look suspicious, for searches
+ * still running. Each still stops at MAX_ATTEMPTS tries in all.
+ */
+async function reopenSuspicious(db: D1Database, now: number): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE lookups SET status = 'queued', queued_at = ?, result = NULL, fetched_at = NULL
+       WHERE status = 'failed' AND attempts < ?
+         AND key IN (SELECT sl.key FROM search_lookups sl JOIN searches s ON s.id = sl.search_id WHERE s.status = 'running')
+         AND ${sells('from', 'lookups')} AND ${sells('to', 'lookups')}`,
+    )
+    .bind(now, MAX_ATTEMPTS)
+    .run();
+}
+
 export async function ingest(db: D1Database, results: LookupResult[], serpapiCalls: number, now: number): Promise<Notice[]> {
-  const stmts: D1PreparedStatement[] = results.map((r) =>
-    r.ok
-      ? db
-          .prepare(
-            "UPDATE lookups SET status = 'done', result = ?, source = ?, fetched_at = ?, claimed_at = NULL WHERE key = ?",
-          )
-          .bind(JSON.stringify(r.options ?? []), r.source ?? null, now, r.key)
-      : db
-          .prepare(
-            `UPDATE lookups SET attempts = attempts + 1, claimed_at = NULL, queued_at = ?,
-               status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'queued' END,
-               result = CASE WHEN attempts + 1 >= ? THEN '[]' ELSE result END,
-               fetched_at = CASE WHEN attempts + 1 >= ? THEN ? ELSE fetched_at END
-             WHERE key = ?`,
-          )
-          // A retry waits behind everything else, so one stubborn lookup can't head every batch.
-          .bind(now, MAX_ATTEMPTS, MAX_ATTEMPTS, MAX_ATTEMPTS, now, r.key),
+  const found = results.filter((r) => r.ok);
+  const stmts: D1PreparedStatement[] = found.map((r) =>
+    db
+      .prepare("UPDATE lookups SET status = 'done', result = ?, source = ?, fetched_at = ?, claimed_at = NULL WHERE key = ?")
+      .bind(JSON.stringify(r.options ?? []), r.source ?? null, now, r.key),
   );
   if (serpapiCalls > 0) {
     stmts.push(
@@ -278,6 +305,27 @@ export async function ingest(db: D1Database, results: LookupResult[], serpapiCal
     );
   }
   for (let i = 0; i < stmts.length; i += CHUNK) await db.batch(stmts.slice(i, i + CHUNK));
+
+  // After the fares above are saved, so they count when judging the empty answers.
+  const failures: D1PreparedStatement[] = [];
+  for (const r of results.filter((x) => !x.ok)) {
+    // An empty answer that doesn't look like a hiccup is taken at its word; anything else gets three tries.
+    const tries = r.noFares === true && !(await suspicious(db, r.key)) ? 1 : MAX_ATTEMPTS;
+    failures.push(
+      db
+        .prepare(
+          `UPDATE lookups SET attempts = attempts + 1, claimed_at = NULL, queued_at = ?,
+             status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'queued' END,
+             result = CASE WHEN attempts + 1 >= ? THEN '[]' ELSE result END,
+             fetched_at = CASE WHEN attempts + 1 >= ? THEN ? ELSE fetched_at END
+           WHERE key = ?`,
+        )
+        // A retry waits behind everything else, so one stubborn lookup can't head every batch.
+        .bind(now, tries, tries, tries, now, r.key),
+    );
+  }
+  for (let i = 0; i < failures.length; i += CHUNK) await db.batch(failures.slice(i, i + CHUNK));
+  if (found.some((r) => (r.options ?? []).length > 0)) await reopenSuspicious(db, now);
 
   const touched = new Set<string>();
   for (let i = 0; i < results.length; i += CHUNK) {

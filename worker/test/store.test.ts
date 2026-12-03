@@ -97,6 +97,109 @@ describe('a search from start to finish', () => {
     expect((await getSearch(env.DB, id))!.status).toBe('done');
   });
 
+  describe('a route Google lists no fares for', () => {
+    // SLC and BOI to MAN and LHR: four routes, one date each.
+    const twoByTwo = () => params({ buddyPass: false, origins: ['SLC', 'BOI'], destinations: ['MAN', 'LHR'] });
+    type Row = { status: string; attempts: number; result: string | null; fetched_at: number | null };
+    const row = async (key: string) => (await env.DB.prepare('SELECT status, attempts, result, fetched_at FROM lookups WHERE key = ?').bind(key).first<Row>())!;
+
+    /** Claims everything once and returns a key per route, e.g. `keys['SLC>MAN']`. */
+    async function claimAll(now = T0): Promise<Record<string, string>> {
+      const keys: Record<string, string> = {};
+      for (const l of (await claimWork(env.DB, 500, now)).lookups) keys[`${l.from}>${l.to}`] = l.key;
+      return keys;
+    }
+    const fares = (key: string, from: string, to: string): LookupResult => ({ key, ok: true, source: 'scraper', options: [nonstop(900, from, to, '2027-04-10T12:00')] });
+    const empty = (key: string): LookupResult => ({ key, ok: false, noFares: true });
+
+    it('is recorded as no flights at once when neither airport has fares anywhere yet', async () => {
+      await createSearch(env.DB, OWNER, twoByTwo(), T0);
+      const k = await claimAll();
+      await ingest(env.DB, [empty(k['BOI>MAN']!)], 0, T0);
+      expect(await row(k['BOI>MAN']!)).toMatchObject({ status: 'failed', attempts: 1, result: '[]', fetched_at: T0 });
+    });
+
+    it('is recorded as no flights at once when only one of its airports has fares', async () => {
+      await createSearch(env.DB, OWNER, twoByTwo(), T0);
+      const k = await claimAll();
+      await ingest(env.DB, [fares(k['SLC>MAN']!, 'SLC', 'MAN')], 0, T0);
+      await ingest(env.DB, [empty(k['BOI>MAN']!), empty(k['SLC>LHR']!)], 0, T0);
+      expect((await row(k['BOI>MAN']!)).status).toBe('failed'); // MAN sells, BOI doesn't yet
+      expect((await row(k['SLC>LHR']!)).status).toBe('failed'); // SLC sells, LHR doesn't yet
+    });
+
+    it('is retried, up to three tries, when both its airports have fares on other routes', async () => {
+      await createSearch(env.DB, OWNER, twoByTwo(), T0);
+      const k = await claimAll();
+      await ingest(env.DB, [fares(k['SLC>MAN']!, 'SLC', 'MAN'), fares(k['BOI>LHR']!, 'BOI', 'LHR')], 0, T0);
+      await ingest(env.DB, [empty(k['SLC>LHR']!)], 0, T0);
+      expect(await row(k['SLC>LHR']!)).toMatchObject({ status: 'queued', attempts: 1 });
+      for (let i = 0; i < 2; i++) {
+        await claimWork(env.DB, 500, T0);
+        await ingest(env.DB, [empty(k['SLC>LHR']!)], 0, T0);
+      }
+      expect(await row(k['SLC>LHR']!)).toMatchObject({ status: 'failed', attempts: 3, result: '[]' });
+      // Three tries is the most it ever gets, even if more fares turn up.
+      await ingest(env.DB, [fares(k['BOI>MAN']!, 'BOI', 'MAN')], 0, T0);
+      expect(await row(k['SLC>LHR']!)).toMatchObject({ status: 'failed', attempts: 3 });
+    });
+
+    it('does not count an answer that came back with no flights as fares', async () => {
+      await createSearch(env.DB, OWNER, twoByTwo(), T0);
+      const k = await claimAll();
+      const none = (key: string): LookupResult => ({ key, ok: true, source: 'scraper', options: [] });
+      await ingest(env.DB, [none(k['SLC>MAN']!), none(k['BOI>LHR']!), empty(k['SLC>LHR']!)], 0, T0);
+      expect((await row(k['SLC>LHR']!)).status).toBe('failed');
+    });
+
+    it('counts fares that arrive in the same batch', async () => {
+      await createSearch(env.DB, OWNER, twoByTwo(), T0);
+      const k = await claimAll();
+      await ingest(env.DB, [empty(k['SLC>LHR']!), fares(k['SLC>MAN']!, 'SLC', 'MAN'), fares(k['BOI>LHR']!, 'BOI', 'LHR')], 0, T0);
+      expect(await row(k['SLC>LHR']!)).toMatchObject({ status: 'queued', attempts: 1 });
+    });
+
+    it('goes back in the queue when fares turn up later for both its airports', async () => {
+      await createSearch(env.DB, OWNER, twoByTwo(), T0);
+      const k = await claimAll();
+      await ingest(env.DB, [empty(k['BOI>MAN']!)], 0, T0);
+      await ingest(env.DB, [fares(k['SLC>MAN']!, 'SLC', 'MAN')], 0, T0 + 1000);
+      expect((await row(k['BOI>MAN']!)).status).toBe('failed'); // only MAN has fares so far
+      await ingest(env.DB, [fares(k['BOI>LHR']!, 'BOI', 'LHR')], 0, T0 + 2000);
+      expect(await row(k['BOI>MAN']!)).toMatchObject({ status: 'queued', attempts: 1, result: null, fetched_at: null });
+      expect((await claimWork(env.DB, 500, T0 + 3000)).lookups.map((l) => l.key)).toContain(k['BOI>MAN']);
+    });
+
+    it('waits for both airports whichever turns up first', async () => {
+      await createSearch(env.DB, OWNER, twoByTwo(), T0);
+      const k = await claimAll();
+      await ingest(env.DB, [empty(k['BOI>MAN']!)], 0, T0);
+      await ingest(env.DB, [fares(k['BOI>LHR']!, 'BOI', 'LHR')], 0, T0 + 1000);
+      expect((await row(k['BOI>MAN']!)).status).toBe('failed'); // only BOI has fares so far
+      await ingest(env.DB, [fares(k['SLC>MAN']!, 'SLC', 'MAN')], 0, T0 + 2000);
+      expect((await row(k['BOI>MAN']!)).status).toBe('queued');
+    });
+
+    it('is not reopened for a search that has already finished', async () => {
+      // Other dates, so the later search doesn't share this lookup.
+      const first = await createSearch(env.DB, OWNER, params({ buddyPass: false, origins: ['BOI'], destinations: ['MAN'], leave: exact('2027-05-01'), ret: exact('2027-05-10') }), T0);
+      const k = await claimAll();
+      await ingest(env.DB, [empty(k['BOI>MAN']!)], 0, T0);
+      expect((await getSearch(env.DB, first.id))!.status).toBe('done');
+      await createSearch(env.DB, OWNER, twoByTwo(), T0 + 1000);
+      const k2 = await claimAll(T0 + 1000);
+      await ingest(env.DB, [fares(k2['SLC>MAN']!, 'SLC', 'MAN'), fares(k2['BOI>LHR']!, 'BOI', 'LHR')], 0, T0 + 2000);
+      expect((await row(k['BOI>MAN']!)).status).toBe('failed');
+    });
+
+    it('keeps three tries for other failures', async () => {
+      await createSearch(env.DB, OWNER, twoByTwo(), T0);
+      const k = await claimAll();
+      await ingest(env.DB, [{ key: k['BOI>MAN']!, ok: false }], 0, T0);
+      expect(await row(k['BOI>MAN']!)).toMatchObject({ status: 'queued', attempts: 1 });
+    });
+  });
+
   it('sends a failed lookup to the back of the queue, so the next run starts on fresh ones', async () => {
     await createSearch(env.DB, OWNER, params({ buddyPass: false, destinations: ['MAN', 'LHR', 'CDG'] }), T0);
     const first = await claimWork(env.DB, 1, T0);

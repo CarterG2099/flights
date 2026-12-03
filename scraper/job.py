@@ -83,7 +83,7 @@ def run(api, scrape, serpapi, *, clock=time.monotonic, sleep=time.sleep, log=pri
         except sources.NoFares as e:
             log(f"{key}: {e}")
             summary["failed"] += 1
-            pending.append({"key": key, "ok": False})
+            pending.append({"key": key, "ok": False, "noFares": True})
             blocks_in_a_row = 0
         except sources.Blocked as scrape_err:
             blocks_in_a_row += 1
