@@ -139,6 +139,17 @@ describe('labels', () => {
     expect(pick.detail(DATA, 'continent:EU')).toBe('Continent · 252 airports');
     expect(pick.detail(DATA, 'QQQ')).toBe('Airport code');
   });
+
+  it('says where an airport is: city and state at home, city and country abroad', () => {
+    expect(pick.whereIs(DATA, 'SLC')).toBe('Salt Lake City, Utah');
+    expect(pick.whereIs(DATA, 'YYZ')).toBe('Toronto, Ontario');
+    expect(pick.whereIs(DATA, 'BAQ')).toBe('Barranquilla, Colombia');
+    expect(pick.whereIs(DATA, 'LHR')).toBe('London, United Kingdom');
+    expect(pick.whereIs(DATA, 'AUA')).toBe('Oranjestad, Aruba'); // a country with no regions
+    expect(pick.whereIs(DATA, 'AXR')).toBe('Arutua Airport, French Polynesia'); // no city listed
+    expect(pick.whereIs(DATA, 'QQQ')).toBe('');
+    expect(pick.whereIs({ airports: { QQA: ['Q Field', 'Qville', 'state:XX-1'] }, places: {} }, 'QQA')).toBe('Qville');
+  });
 });
 
 describe('server-side picks', () => {

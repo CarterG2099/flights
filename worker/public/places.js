@@ -77,6 +77,19 @@ export function chipLabel(data, pick) {
   return a ? `${pick} ${a[1] || a[0]}` : pick;
 }
 
+/**
+ * Where an airport is, for people who don't know the codes: "Salt Lake City, Utah",
+ * "Barranquilla, Colombia". States and provinces are familiar; other regions aren't,
+ * so abroad it's the country. Empty for a code the data doesn't know.
+ */
+export function whereIs(data, code) {
+  const a = data.airports[code];
+  if (!a) return '';
+  const place = data.places[a[2]];
+  const area = !place ? '' : place.kind === 'Region' ? place.in : place.name;
+  return [a[1] || a[0], area].filter(Boolean).join(', ');
+}
+
 /** The grey line under a suggestion. */
 export function detail(data, pick) {
   if (isPlace(pick)) {

@@ -78,6 +78,7 @@ legend { font-weight: 700; padding: 0 6px; }
 .estimate { color: var(--muted); }
 .price { font-size: 1.4rem; font-weight: 700; }
 .route { font-weight: 600; }
+.where { margin: 2px 0 4px; }
 .tag { display: inline-block; font-size: .75rem; font-weight: 700; padding: 2px 8px; border-radius: 999px; margin-right: 6px; }
 .tag.buddy { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
 .tag.cash { background: color-mix(in srgb, var(--brand) 14%, transparent); color: var(--brand); }

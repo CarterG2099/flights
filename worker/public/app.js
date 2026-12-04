@@ -1,4 +1,5 @@
 import { picker } from './picker.js';
+import { whereIs } from './places.js';
 import { addDays, DAYS, day, duration, esc, eta, money, needsHomeScreen, searchBody, standbyLines, upcomingMonths, vapidKeyBytes, whenText } from './ui.js';
 
 const app = document.getElementById('app');
@@ -268,7 +269,9 @@ async function renderForm() {
 
 // ---------- results ----------
 
-function tripCard(t, s) {
+function tripCard(t, s, data) {
+  const from = whereIs(data, t.from);
+  const to = whereIs(data, t.to);
   const route =
     t.kind === 'buddy'
       ? `${esc(s.params.home)} <span class="muted">⇢ standby ⇢</span> ${esc(t.from)} → ${esc(t.to)}`
@@ -285,6 +288,7 @@ function tripCard(t, s) {
       <div><span class="tag ${t.kind}">${t.kind === 'buddy' ? 'Buddy pass' : 'Buy direct'}</span><span class="route">${route}</span></div>
       <div class="price">${money(t.total)}</div>
     </div>
+    ${from || to ? `<div class="where">${esc(from || t.from)} → <strong>${esc(to || t.to)}</strong></div>` : ''}
     <div class="row muted small">
       <span>${dates} · ${esc(t.airlines.join(', '))} · ${stops} · ${duration(t.durationMin)}</span>
       <span>${money(t.perPerson)} / person</span>
@@ -296,7 +300,7 @@ function tripCard(t, s) {
 }
 
 async function renderSearch(id) {
-  const s = await api(`/api/searches/${id}`);
+  const [s, data] = await Promise.all([api(`/api/searches/${id}`), placesData()]);
   const p = s.params;
   const running = s.status === 'running';
   const pct = s.progress.total ? Math.round((s.progress.done / s.progress.total) * 100) : 0;
@@ -313,7 +317,7 @@ async function renderSearch(id) {
         <progress max="100" value="${pct}"></progress>
         <p class="muted small">This keeps going if you close the page. With notifications on, you'll get one when it's done.</p></div>` : ''}
     ${!running && !s.results.length ? '<p>No flights matched. Try looser limits, more dates, or more airports.</p>' : ''}
-    ${s.results.map((t) => tripCard(t, s)).join('')}`;
+    ${s.results.map((t) => tripCard(t, s, data)).join('')}`;
 
   const del = document.getElementById('delete');
   if (del) del.onclick = async () => {
