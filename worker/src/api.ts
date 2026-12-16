@@ -2,7 +2,7 @@ import { DEFAULT_HUBS } from './config';
 import type { Env } from './env';
 import { startScraper } from './github';
 import { parseSubscription, removeSubscription, saveSubscription, sendNotices } from './push';
-import { createSearch, deleteSearch, getSearch, isoDay, listSearches, progress, recheck, startRun } from './store';
+import { createSearch, deleteSearch, editSearch, getSearch, isoDay, listSearches, progress, recheck, startRun } from './store';
 import type { SearchParams } from './types';
 import { estimate, parseSearch } from './validate';
 
@@ -90,6 +90,14 @@ export async function familyApi(req: Request, env: Env, ctx: ExecutionContext, m
         bestPerPerson: s.best_per_person,
         lastRunAt: s.last_run_at,
       });
+    }
+    if (!m[2] && req.method === 'PUT') {
+      if (s.owner !== me) return err(403, 'Only the person who made a search can edit it');
+      const parsed = parseSearch(await body(req), isoDay(now));
+      if (!parsed.ok) return err(400, parsed.error);
+      ctx.waitUntil(sendNotices(env, await editSearch(env.DB, s.id, parsed.params, now)));
+      ctx.waitUntil(startScraper(env));
+      return json({ id: s.id });
     }
     if (!m[2] && req.method === 'DELETE') {
       if (s.owner !== me) return err(403, 'Only the person who made a search can delete it');

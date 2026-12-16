@@ -64,6 +64,40 @@ export function upcomingMonths(today, n = 13) {
  * One side of "when" from the form. Fields are named after the side:
  * leaveMode, leaveDate, leaveFlex, leaveStart, leaveEnd, leaveMonths, leaveDays.
  */
+/**
+ * A saved search's settings as form values, the other way from searchBody:
+ * what the form starts with when a search is edited or duplicated.
+ */
+export function formFields(p) {
+  const side = (name, r) => {
+    const fields = { [`${name}Mode`]: r?.mode ?? 'exact', [`${name}Days`]: (r?.weekdays ?? []).map(String), [`${name}Months`]: [] };
+    if (r?.mode === 'range') return { ...fields, [`${name}Start`]: r.start, [`${name}End`]: r.end };
+    if (r?.mode === 'months') return { ...fields, [`${name}Months`]: [...r.months] };
+    return { ...fields, [`${name}Date`]: r?.date ?? '', [`${name}Flex`]: String(r?.flex ?? 0) };
+  };
+  const text = (v) => (v === null || v === undefined ? '' : String(v));
+  return {
+    name: p.name,
+    origins: [...p.originPicks],
+    destinations: [...p.destinationPicks],
+    tripType: p.tripType,
+    ...side('leave', p.leave),
+    ...side('ret', p.ret),
+    minNights: text(p.minNights),
+    maxNights: text(p.maxNights),
+    maxStops: text(p.maxStops),
+    maxHours: text(p.maxHours),
+    hideSlow: p.hideSlow !== false,
+    hubBufferMin: text(p.hubBufferMin ?? 60),
+    travelers: String(p.travelers),
+    buddyPass: p.buddyPass,
+    home: [p.home],
+    hubs: [...p.hubs],
+    watch: p.watch,
+    targetPrice: text(p.targetPrice),
+  };
+}
+
 export function dateRule(f, side) {
   const weekdays = list(f[`${side}Days`]).map(Number);
   const mode = f[`${side}Mode`];

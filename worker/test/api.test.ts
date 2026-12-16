@@ -108,6 +108,36 @@ describe('searches', () => {
     expect((await call(`/api/searches/${id}`, { as: CARTER })).status).toBe(404);
   });
 
+  it('lets only the owner edit a search, which clears its results and searches again with the new settings', async () => {
+    const { id } = (await (await call('/api/searches', { method: 'POST', as: CARTER, body: JSON.stringify({ ...search, buddyPass: false }) })).json()) as { id: string };
+    for (let step = 0; step < 2; step++) {
+      const work = await claimWork(env.DB, 500, Date.now()); // the fare, then the flights home
+      await ingest(env.DB, work.lookups.map((l) => ({ key: l.key, ok: true, source: 'scraper', options: [nonstop(900, l.from, l.to, `${l.date}T12:00`)] })), 0, Date.now());
+    }
+    expect(await (await call(`/api/searches/${id}`, { as: CARTER })).json()).toMatchObject({ status: 'done', bestPerPerson: 900 });
+
+    const changed = { ...search, buddyPass: false, destinations: ['CDG'], name: 'Paris' };
+    expect((await call(`/api/searches/${id}`, { method: 'PUT', as: MOM, body: JSON.stringify(changed) })).status).toBe(403);
+    expect((await call(`/api/searches/${id}`, { method: 'PUT', as: CARTER, body: JSON.stringify({ ...changed, origins: ['SALT'] }) })).status).toBe(400);
+    expect(await (await call(`/api/searches/${id}`, { as: CARTER })).json()).toMatchObject({ status: 'done', params: { destinations: ['MAN'] } }); // refused edits change nothing
+
+    const saved = await call(`/api/searches/${id}`, { method: 'PUT', as: CARTER, body: JSON.stringify(changed) });
+    expect(await saved.json()).toEqual({ id });
+    expect(await (await call(`/api/searches/${id}`, { as: CARTER })).json()).toMatchObject({
+      status: 'running',
+      results: [],
+      bestPerPerson: null,
+      params: { name: 'Paris', destinations: ['CDG'] },
+      progress: { done: 0, total: 1 },
+    });
+    const work = await claimWork(env.DB, 500, Date.now());
+    expect(work.lookups.map((l) => l.to)).toEqual(['CDG']);
+    const notices = await ingest(env.DB, work.lookups.map((l) => ({ key: l.key, ok: true, source: 'scraper', options: [nonstop(700, l.from, l.to, `${l.date}T12:00`)] })), 0, Date.now());
+    const home = await claimWork(env.DB, 500, Date.now());
+    notices.push(...(await ingest(env.DB, home.lookups.map((l) => ({ key: l.key, ok: true, source: 'scraper', options: [nonstop(700, l.to, l.from, `${l.ret}T12:00`)] })), 0, Date.now())));
+    expect(notices.map((n) => n.title)).toEqual(['Results ready: Paris']); // told afresh, not as a price drop
+  });
+
   it('refuses to re-run a search that is still running', async () => {
     const { id } = (await (await call('/api/searches', { method: 'POST', as: CARTER, body: JSON.stringify(search) })).json()) as { id: string };
     expect((await call(`/api/searches/${id}/rerun`, { method: 'POST', as: CARTER })).status).toBe(409);

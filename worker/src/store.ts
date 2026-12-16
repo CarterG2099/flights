@@ -60,6 +60,21 @@ export async function createSearch(db: D1Database, owner: string, p: SearchParam
 }
 
 /** Starts a fresh run. Anything another search fetched recently is reused, so a run can finish without the scraper. */
+/**
+ * New settings for a search: what it found before no longer applies, so it
+ * starts over as if new, with its results, the price its alerts compare
+ * against, and its last run cleared, and says "Results ready" again when done.
+ */
+export async function editSearch(db: D1Database, id: string, p: SearchParams, now: number): Promise<Notice[]> {
+  await db
+    .prepare(
+      'UPDATE searches SET params = ?, results = NULL, best_per_person = NULL, alerted_per_person = NULL, last_run_at = NULL, last_recheck_at = NULL WHERE id = ?',
+    )
+    .bind(JSON.stringify(p), id)
+    .run();
+  return startRun(db, id, p, now);
+}
+
 export async function startRun(db: D1Database, id: string, p: SearchParams, now: number): Promise<Notice[]> {
   const scouting = scouts(p) !== null;
   await db.batch([

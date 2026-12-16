@@ -1,6 +1,6 @@
 import { picker } from './picker.js';
 import { whereIs } from './places.js';
-import { addDays, DAYS, day, duration, esc, eta, filterTrips, money, needsHomeScreen, NO_FILTERS, returnLine, searchBody, seenAgo, standbyLines, upcomingMonths, vapidKeyBytes, whenText } from './ui.js';
+import { addDays, DAYS, day, duration, esc, eta, filterTrips, formFields, money, needsHomeScreen, NO_FILTERS, returnLine, searchBody, seenAgo, standbyLines, upcomingMonths, vapidKeyBytes, whenText } from './ui.js';
 
 const app = document.getElementById('app');
 let me = null;
@@ -124,12 +124,35 @@ function whenSide(side, title, tomorrow, months) {
   </div>`;
 }
 
-async function renderForm() {
+/** Puts saved values into the form's fields; the place pickers are filled separately. */
+function fillForm(form, fields) {
+  for (const [name, value] of Object.entries(fields)) {
+    const el = form.elements[name];
+    if (!el) continue;
+    if (Array.isArray(value)) {
+      for (const box of form.querySelectorAll(`input[name="${name}"]`)) box.checked = value.includes(box.value);
+    } else if (el instanceof RadioNodeList) {
+      el.value = value;
+    } else if (el.type === 'checkbox') {
+      el.checked = Boolean(value);
+    } else {
+      el.value = value;
+    }
+  }
+}
+
+/**
+ * The search form: empty for a new search, or started from a saved one's
+ * settings (`start`, from formFields) to duplicate it, or to edit it in place
+ * when `editing` is its id.
+ */
+async function renderForm(start = null, editing = null) {
   const data = await placesData();
   const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
   const months = upcomingMonths(new Date().toISOString().slice(0, 10));
   app.innerHTML = `
-    <h1>New search</h1>
+    <h1>${editing ? `Edit ${esc(start.name)}` : 'New search'}</h1>
+    ${editing ? '<p class="muted small">Saving clears this search\'s results and searches again with the new settings.</p>' : ''}
     <form id="f">
       <div class="field"><label>Name <span class="hint">optional</span></label><input type="text" name="name" placeholder="Spring break"></div>
 
@@ -180,16 +203,17 @@ async function renderForm() {
 
       <p class="estimate" id="estimate"></p>
       <p class="error" id="error"></p>
-      <button type="submit">Search</button>
+      <button type="submit">${editing ? 'Save and search again' : 'Search'}</button>
     </form>`;
 
   const form = document.getElementById('f');
   const changed = () => form.dispatchEvent(new Event('input'));
   const pick = (id, opts) => picker(document.getElementById(id), { data, onChange: changed, ...opts });
-  const from = pick('from', { picks: ['SLC'], placeholder: 'Type an airport, city, state, or country' });
-  const to = pick('to', { placeholder: 'Type a city, airport, state, country, or continent' });
-  const home = pick('home', { picks: ['SLC'], places: false, max: 1, placeholder: 'Airport' });
-  const hubs = pick('hubs', { picks: me.defaultHubs, places: false, placeholder: 'Add a city' });
+  const from = pick('from', { picks: start?.origins ?? ['SLC'], placeholder: 'Type an airport, city, state, or country' });
+  const to = pick('to', { picks: start?.destinations ?? [], placeholder: 'Type a city, airport, state, country, or continent' });
+  const home = pick('home', { picks: start?.home ?? ['SLC'], places: false, max: 1, placeholder: 'Airport' });
+  const hubs = pick('hubs', { picks: start?.hubs ?? me.defaultHubs, places: false, placeholder: 'Add a city' });
+  if (start) fillForm(form, start);
   form.querySelector('.quick').addEventListener('click', (e) => {
     const b = e.target.closest('[data-place]');
     if (b) to.add(b.dataset.place);
@@ -256,12 +280,15 @@ async function renderForm() {
     if (form.leaveDate.value && !form.retDate.value) form.retDate.value = addDays(form.leaveDate.value, 7);
   });
   sync();
+  if (start) estimate(); // a filled-in form shows its size straight away
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const button = form.querySelector('button[type=submit]');
     button.disabled = true;
     try {
-      const { id } = await api('/api/searches', { method: 'POST', body: JSON.stringify(values()) });
+      const { id } = editing
+        ? await api(`/api/searches/${editing}`, { method: 'PUT', body: JSON.stringify(values()) })
+        : await api('/api/searches', { method: 'POST', body: JSON.stringify(values()) });
       location.hash = `#/search/${id}`;
     } catch (err) {
       document.getElementById('error').textContent = err.message;
@@ -342,7 +369,9 @@ async function renderSearch(id, opened = true) {
     <p><a href="#/">← Searches</a></p>
     <div class="row"><h1>${esc(p.name)}</h1>
       <span>${s.owner === me.email ? `<button class="secondary" id="rerun" ${running ? 'disabled' : ''}>Search again</button>
-        <button class="danger" id="delete">Delete</button>` : ''}</span></div>
+        <a class="button secondary" href="#/search/${id}/edit">Edit</a>` : ''}
+        <a class="button secondary" href="#/search/${id}/copy">Duplicate</a>
+        ${s.owner === me.email ? '<button class="danger" id="delete">Delete</button>' : ''}</span></div>
     <p class="muted small">${p.travelers} traveler${p.travelers === 1 ? '' : 's'} · ${esc(whenText(p))}
       ${s.lastRunAt ? ` · checked ${new Date(s.lastRunAt).toLocaleString()}` : ''}
       ${p.watch ? '<span class="tag watch">Watching</span>' : ''}</p>
@@ -391,6 +420,14 @@ async function renderSearch(id, opened = true) {
   if (running) poll = setTimeout(() => renderSearch(id, false).catch(showError), 15000);
 }
 
+/** The form started from a saved search: to edit it in place, or as a new copy. */
+async function renderCopy(id, editing) {
+  const s = await api(`/api/searches/${id}`);
+  const fields = formFields(s.params);
+  if (editing) return renderForm(fields, id);
+  return renderForm({ ...fields, name: `${s.params.name} (copy)` });
+}
+
 // ---------- routing ----------
 
 function showError(e) {
@@ -400,8 +437,10 @@ function showError(e) {
 function route() {
   clearTimeout(poll);
   const hash = location.hash || '#/';
-  const m = hash.match(/^#\/search\/([0-9a-f-]{36})$/);
-  const go = m ? renderSearch(m[1]) : hash === '#/new' ? renderForm() : renderList();
+  const m = hash.match(/^#\/search\/([0-9a-f-]{36})(\/edit|\/copy)?$/);
+  const go = !m ? (hash === '#/new' ? renderForm() : renderList())
+    : !m[2] ? renderSearch(m[1])
+    : renderCopy(m[1], m[2] === '/edit');
   go.catch(showError);
 }
 

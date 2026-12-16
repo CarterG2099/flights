@@ -380,3 +380,33 @@ describe('result filters', () => {
     expect(ui.legMinutes([seg('SLC', 'JFK', '2027-04-10T09:00', '2027-04-10T15:00', 240), seg('JFK', 'LHR', '2027-04-10T17:00', '2027-04-11T05:00', 420)])).toBe(13 * 60);
   });
 });
+
+describe('formFields', () => {
+  const saved = (over: object) =>
+    ({
+      name: 'Spring', home: 'SLC', originPicks: ['SLC', 'state:US-ID'], destinationPicks: ['continent:EU'], origins: ['SLC', 'BOI'], destinations: ['MAN'],
+      hubs: ['DEN', 'LAX'], tripType: 'rt', leave: { mode: 'exact', date: '2027-04-10', flex: 2, weekdays: [6] }, ret: { mode: 'months', months: ['2027-04'], weekdays: [] },
+      minNights: null, maxNights: 9, maxStops: 1, maxHours: 18, hideSlow: false, hubBufferMin: 90, travelers: 3, buddyPass: true, targetPrice: 450, watch: true, ...over,
+    }) as never;
+  const back = (p: never) => ui.searchBody(ui.formFields(p));
+
+  it('turns a saved search back into the form, so saving it unchanged sends the same settings', () => {
+    expect(back(saved({}))).toEqual({
+      name: 'Spring', origins: ['SLC', 'state:US-ID'], destinations: ['continent:EU'], tripType: 'rt',
+      leave: { mode: 'exact', date: '2027-04-10', flex: 2, weekdays: [6] }, ret: { mode: 'months', months: ['2027-04'], weekdays: [] },
+      minNights: null, maxNights: 9, maxStops: 1, maxHours: 18, hideSlow: false, hubBufferMin: 90, travelers: 3, buddyPass: true,
+      home: 'SLC', hubs: ['DEN', 'LAX'], watch: true, targetPrice: 450,
+    });
+  });
+
+  it('keeps date ranges, one-way trips, and older searches saved before newer settings existed', () => {
+    const ranged = back(saved({ leave: { mode: 'range', start: '2027-04-01', end: '2027-04-30', weekdays: [5, 6] }, tripType: 'ow', ret: null }));
+    expect(ranged).toMatchObject({ leave: { mode: 'range', start: '2027-04-01', end: '2027-04-30', weekdays: [5, 6] }, tripType: 'ow', ret: null });
+    const older = back(saved({ hideSlow: undefined, hubBufferMin: undefined, watch: false, targetPrice: null }));
+    expect(older).toMatchObject({ hideSlow: true, hubBufferMin: 60, watch: false, targetPrice: null });
+  });
+
+  it('fills the form fields by their names, with numbers as text the way inputs hold them', () => {
+    expect(ui.formFields(saved({}))).toMatchObject({ leaveMode: 'exact', leaveDate: '2027-04-10', leaveFlex: '2', leaveDays: ['6'], retMode: 'months', retMonths: ['2027-04'], minNights: '', maxNights: '9', travelers: '3', home: ['SLC'] });
+  });
+});
