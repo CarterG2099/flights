@@ -53,6 +53,16 @@ const SEARCH = {
     maxNights: { type: 'integer', minimum: 1, maximum: 365 },
     maxStops: { type: 'integer', minimum: 0, maximum: 2 },
     maxHours: { type: 'integer', minimum: 1, maximum: 60, description: 'Longest flying time each way, layovers included' },
+    hideSlow: {
+      type: 'boolean',
+      description: "Leave out trips over twice the route's fastest or with more than one overnight layover. Default true",
+    },
+    hubBufferMin: {
+      type: 'integer',
+      minimum: 0,
+      maximum: 720,
+      description: 'Buddy pass: minutes at the hub between the Southwest standby flight and the paid flight, each way. Default 60',
+    },
     travelers: { type: 'integer', minimum: 1, maximum: 9, description: 'Default 1' },
     buddyPass: {
       type: 'boolean',

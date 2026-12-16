@@ -1,6 +1,7 @@
-"""One scheduled run: take lookups from the Worker, fetch fares, send them back.
+"""One run: keep taking lookups from the Worker, fetching fares and sending them back until the
+queue is empty or the time is up.
 
-Run by GitHub Actions every 10 minutes, one run at a time. Environment:
+Started by the Worker while there is work. Environment:
     FLIGHTS_API             e.g. https://flights.example.workers.dev
     SCRAPER_TOKEN           shared secret with the Worker
     CF_ACCESS_CLIENT_ID     Access service token, so the request gets past Access
@@ -17,10 +18,14 @@ import urllib.request
 
 import sources
 
-# About what fits in MAX_RUN_SECONDS at 2-5 seconds apart.
-BATCH = 350
+# Small claims, taken again and again: a run that stops early leaves few lookups locked, a
+# search's second pass, queued once the first pass's results are in, starts in the same run, and
+# the scrapers running side by side each get a share of a small search.
+CLAIM = 20
 POST_EVERY = 20
 MAX_RUN_SECONDS = 25 * 60
+# Seconds between requests. Fetching takes about 0.3 s; 2-5 s here made waiting 90% of a run.
+PAUSE = (0.5, 1.5)
 SERPAPI_MAX_PER_RUN = 10
 # Two blocks in a row means Google has noticed us; stop and let the next run try.
 STOP_AFTER_BLOCKS = 2
@@ -55,12 +60,11 @@ def run(api, scrape, serpapi, *, clock=time.monotonic, sleep=time.sleep, log=pri
     """Returns a summary dict. `scrape(lookup)` and `serpapi(lookup)` return options or raise
     sources.Blocked; `serpapi` is None when there is no key."""
     started = clock()
-    work = api.work(BATCH)
-    lookups = work["lookups"]
-    serp_budget = min(SERPAPI_MAX_PER_RUN, work.get("serpapiRemaining", 0)) if serpapi else 0
     pending, serp_calls_unsent = [], 0
-    summary = {"claimed": len(lookups), "scraper": 0, "serpapi": 0, "failed": 0, "stopped": None}
+    summary = {"claimed": 0, "scraper": 0, "serpapi": 0, "failed": 0, "stopped": None}
+    serp_budget = None
     blocks_in_a_row = 0
+    fetched_any = False
 
     def flush():
         nonlocal pending, serp_calls_unsent
@@ -68,48 +72,73 @@ def run(api, scrape, serpapi, *, clock=time.monotonic, sleep=time.sleep, log=pri
             api.results(pending, serp_calls_unsent)
         pending, serp_calls_unsent = [], 0
 
-    for i, lookup in enumerate(lookups):
+    def stop_reason():
         if clock() - started > MAX_RUN_SECONDS:
-            summary["stopped"] = "time"
-            break
+            return "time"
         if blocks_in_a_row >= STOP_AFTER_BLOCKS:
-            summary["stopped"] = "blocked"
+            return "blocked"
+        return None
+
+    while summary["stopped"] is None:
+        summary["stopped"] = stop_reason()
+        if summary["stopped"]:
             break
-        key = lookup["key"]
-        try:
-            pending.append({"key": key, "ok": True, "source": "scraper", "options": scrape(lookup)})
-            summary["scraper"] += 1
-            blocks_in_a_row = 0
-        except sources.NoFares as e:
-            log(f"{key}: {e}")
-            summary["failed"] += 1
-            pending.append({"key": key, "ok": False, "noFares": True})
-            blocks_in_a_row = 0
-        except sources.Blocked as scrape_err:
-            blocks_in_a_row += 1
-            result = {"key": key, "ok": False}
-            if serp_budget > 0:
-                serp_budget -= 1
-                serp_calls_unsent += 1
-                try:
-                    result = {"key": key, "ok": True, "source": "serpapi", "options": serpapi(lookup)}
-                    summary["serpapi"] += 1
-                except sources.Blocked as serp_err:
-                    log(f"{key}: {scrape_err}; {serp_err}")
-            else:
-                log(f"{key}: {scrape_err}; no SerpApi budget left")
-            if not result["ok"]:
+        work = api.work(CLAIM)
+        lookups = work["lookups"]
+        if not lookups:
+            break
+        if serp_budget is None:
+            serp_budget = min(SERPAPI_MAX_PER_RUN, work.get("serpapiRemaining", 0)) if serpapi else 0
+        summary["claimed"] += len(lookups)
+
+        for lookup in lookups:
+            summary["stopped"] = stop_reason()
+            if summary["stopped"]:
+                break
+            if fetched_any:
+                sleep(random.uniform(*PAUSE))  # spaced out like a person clicking around
+            fetched_any = True
+            key = lookup["key"]
+            try:
+                pending.append({"key": key, "ok": True, "source": "scraper", "options": scrape(lookup)})
+                summary["scraper"] += 1
+                blocks_in_a_row = 0
+            except sources.NoFares as e:
+                log(f"{key}: {e}")
                 summary["failed"] += 1
-            pending.append(result)
-        except Exception as e:  # a reply we can't read; skipping it beats losing the rest of the batch
-            log(f"{key}: {type(e).__name__}: {e}")
-            summary["failed"] += 1
-            pending.append({"key": key, "ok": False})
-        if len(pending) >= POST_EVERY:
-            flush()
-        if i < len(lookups) - 1:
-            sleep(random.uniform(2, 5))  # spaced out like a person clicking around
-    flush()
+                pending.append({"key": key, "ok": False, "noFares": True})
+                blocks_in_a_row = 0
+            except sources.GoogleError as e:
+                log(f"{key}: {e}")
+                summary["failed"] += 1
+                pending.append({"key": key, "ok": False})
+                blocks_in_a_row = 0
+            except sources.Blocked as scrape_err:
+                blocks_in_a_row += 1
+                result = {"key": key, "ok": False}
+                if lookup["kind"] == "back":
+                    log(f"{key}: {scrape_err}")  # SerpApi can't pick up a search Google started
+                elif serp_budget > 0:
+                    serp_budget -= 1
+                    serp_calls_unsent += 1
+                    try:
+                        result = {"key": key, "ok": True, "source": "serpapi", "options": serpapi(lookup)}
+                        summary["serpapi"] += 1
+                    except sources.Blocked as serp_err:
+                        log(f"{key}: {scrape_err}; {serp_err}")
+                else:
+                    log(f"{key}: {scrape_err}; no SerpApi budget left")
+                if not result["ok"]:
+                    summary["failed"] += 1
+                pending.append(result)
+            except Exception as e:  # a reply we can't read; skipping it beats losing the rest of the batch
+                log(f"{key}: {type(e).__name__}: {e}")
+                summary["failed"] += 1
+                pending.append({"key": key, "ok": False})
+            if len(pending) >= POST_EVERY:
+                flush()
+        # Sent before claiming again, so the Worker can queue a search's next pass.
+        flush()
     # Lookups left unprocessed stay claimed; the Worker hands them out again after 30 minutes.
     return summary
 

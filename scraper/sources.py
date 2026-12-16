@@ -2,13 +2,15 @@
 
 Both return the same shape the Worker stores:
     {"price": int, "airlines": [str], "segments": [{from, to, dep, arr, durationMin, airline, flightNo}]}
-For a round trip the price is the whole round trip and the segments are the outbound flight.
+For a round trip the price is the whole round trip and the segments are the outbound flight;
+for the flights home ("back" lookups) the segments are the return flight.
 """
 
 import json
 import re
 import urllib.parse
 import urllib.request
+from unittest import mock
 
 SERPAPI_URL = "https://serpapi.com/search.json"
 
@@ -18,8 +20,12 @@ class Blocked(Exception):
 
 
 class NoFares(Exception):
-    """The source answered but listed no fares. Worth a retry, but not a sign of being blocked:
-    a continent search asks about plenty of airport pairs nobody flies between."""
+    """The source answered but listed no fares. Not a sign of being blocked, and not worth asking
+    again: a continent search asks about plenty of airport pairs nobody flies between."""
+
+
+class GoogleError(Exception):
+    """Google sent an error page in place of the flights. Not a block, but worth asking again."""
 
 
 def _hhmm(date, time):
@@ -56,12 +62,46 @@ def normalize_scraper(flights):
 
 
 def fetch_scraper(lookup):
-    """Free path. Raises Blocked when Google refuses or sends a page we can't read, NoFares when it
-    lists no fares."""
-    # These two calls are what fast_flights.get_flights does for a one-way or round-trip search;
-    # making them separately keeps the page, so a failure can say what Google actually sent.
+    """Free path. Raises Blocked when Google refuses or sends a page we can't read, GoogleError
+    when it sends its error page, NoFares when it lists no fares."""
+    if lookup["kind"] == "back":
+        return fetch_return(lookup)
+    return accept_empty(lookup, normalize_scraper(_search(_query(lookup))))
+
+
+def fetch_return(lookup):
+    """The flights home for a round trip, once the outbound named in lookup["via"] (like
+    "DL835 LA2483") is picked: the same round-trip search, then Google's page for that pick.
+    Raises NoFares when the outbound is gone or Google won't show what follows it."""
+    from fast_flights import fetcher
+    from fast_flights.querying import select_flight
+
+    query = _query({**lookup, "kind": "rt"})
+    outbound = next((f for f in _search(query) if _flight_codes(f) == lookup["via"]), None)
+    if outbound is None:
+        raise NoFares(f"outbound {lookup['via']} is no longer listed")
+
+    def one_way_instead(*args, **kwargs):
+        raise NoFares("Google would not show the flights home for this outbound")
+
+    # When Google won't serve the page for the picked outbound, the library quietly searches the
+    # way home on its own, which prices one-way tickets rather than this round trip. Refuse that.
+    try:
+        with mock.patch.object(fetcher, "_get_directional_leg_results", one_way_instead):
+            found = fetcher.get_return_flights(select_flight(query, outbound))
+    except NoFares:
+        raise
+    except Exception as e:
+        raise Blocked(f"scraper: {type(e).__name__}: {e}") from e
+    return accept_empty(lookup, normalize_scraper(found))
+
+
+def _flight_codes(f):
+    return " ".join(f"{s.airline_code}{s.flight_number}" for s in f.flights)
+
+
+def _query(lookup):
     from fast_flights import FlightQuery, Passengers, create_query
-    from fast_flights import fetcher, parser
 
     airlines = [lookup["airline"]] if lookup["airline"] else None
     legs = [FlightQuery(date=lookup["date"], from_airport=lookup["from"], to_airport=lookup["to"],
@@ -69,7 +109,7 @@ def fetch_scraper(lookup):
     if lookup["kind"] == "rt":
         legs.append(FlightQuery(date=lookup["ret"], from_airport=lookup["to"], to_airport=lookup["from"],
                                 max_stops=lookup["maxStops"], airlines=airlines))
-    query = create_query(
+    return create_query(
         flights=legs,
         trip="round-trip" if lookup["kind"] == "rt" else "one-way",
         seat="economy",
@@ -77,6 +117,14 @@ def fetch_scraper(lookup):
         language="en-US",
         currency="USD",
     )
+
+
+def _search(query):
+    """Google's results for a search, as fast_flights Flights objects."""
+    # These two calls are what fast_flights.get_flights does for a one-way or round-trip search;
+    # making them separately keeps the page, so a failure can say what Google actually sent.
+    from fast_flights import fetcher, parser
+
     try:
         html = fetcher.fetch_flights_html(query)
     except Exception as e:  # the library raises on blocks and HTTP errors
@@ -84,13 +132,13 @@ def fetch_scraper(lookup):
     try:
         found = parser.parse(html)
     except Exception as e:
-        # Google sometimes answers a route it has no fares for with an error in place of the
-        # flight list (seen from GitHub's servers). That's an answer, not a refusal.
+        # Google sometimes answers with an error in place of the flight list (seen from GitHub's
+        # servers). Asked again later it usually lists fares, but it isn't a refusal either.
         error = re.search(r"key: 'ds:1',\s*data:\[(\d+),null,\[\[\"type\.googleapis\.com/[\w.]+\.ErrorResponse\"", html)
         if error:
-            raise NoFares(f"Google answered with error {error.group(1)}") from e
+            raise GoogleError(f"Google answered with error {error.group(1)}") from e
         raise Blocked(f"scraper: {type(e).__name__}: {e}; {page_hint(html)}") from e
-    return accept_empty(lookup, normalize_scraper(found))
+    return found
 
 
 def page_hint(html):
@@ -106,7 +154,7 @@ def page_hint(html):
 
 def accept_empty(lookup, options):
     """No Southwest flight on a route that day is a real answer. No fares at all between two
-    airports is often real too, but can be a bad page, so it counts as a failure to retry later."""
+    airports is reported as such, so the Worker can tell it from a lookup that failed."""
     if not options and not lookup["airline"]:
         raise NoFares("no fares returned for an open search")
     return options

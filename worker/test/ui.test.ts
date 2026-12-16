@@ -21,9 +21,11 @@ describe('formatting', () => {
   });
 
   it('gives a rough wait time that grows with the search', () => {
-    expect(ui.eta(2)).toBe('about 11 min');
-    expect(ui.eta(700)).toBe('about 1 hour');
-    expect(ui.eta(1400)).toBe('about 2 hours');
+    expect(ui.eta(2)).toBe('about 3 min');
+    expect(ui.eta(700)).toBe('about 9 min');
+    expect(ui.eta(1400)).toBe('about 16 min');
+    expect(ui.eta(4000)).toBe('about 40 min');
+    expect(ui.eta(8000)).toBe('about 1.5 hours');
   });
 });
 
@@ -44,6 +46,8 @@ describe('searchBody', () => {
     maxNights: '9',
     maxStops: '',
     maxHours: '18',
+    hideSlow: 'on',
+    hubBufferMin: '90',
     travelers: '2',
     buddyPass: true,
     home: ['SLC'],
@@ -64,6 +68,8 @@ describe('searchBody', () => {
       maxNights: 9,
       maxStops: null,
       maxHours: 18,
+      hideSlow: true,
+      hubBufferMin: 90,
       travelers: 2,
       buddyPass: true,
       home: 'SLC',
@@ -71,6 +77,10 @@ describe('searchBody', () => {
       watch: false,
       targetPrice: null,
     });
+  });
+
+  it('shows slow trips when the box is unticked', () => {
+    expect(ui.searchBody({ ...form, hideSlow: undefined }).hideSlow).toBe(false);
   });
 
   it('sends no return or nights for one way, and keeps the target only on a watch', () => {
@@ -157,34 +167,58 @@ describe('standbyLines', () => {
       buddy: { hub: 'DEN', out, back },
     }) as unknown as Itinerary;
 
-  it('names the latest standby flight and the time it leaves before the paid one', () => {
-    const [out, back] = ui.standbyLines(
+  const offDay = { offDay: true, suggested: null, backups: 0, risk: 'tight', backupPrice: null };
+
+  it('names the standby flight to take, the time it leaves, the fallbacks, and the rating', () => {
+    const lines = ui.standbyLines(
       trip(
-        { date: '2027-04-10', flights: 3, offDay: false, suggested: seg('SLC', 'DEN', '2027-04-10T11:30', '2027-04-10T13:00', 90, 'WN', '1234') },
-        { date: '2027-04-20', flights: 1, offDay: false, suggested: null },
+        { date: '2027-04-10', flights: 3, offDay: false, suggested: seg('SLC', 'DEN', '2027-04-10T11:30', '2027-04-10T13:00', 90, 'WN', '1234'), backups: 2, risk: 'safe', backupPrice: 89 },
+        { date: '2027-04-20', flights: 1, offDay: false, suggested: null, backups: null, risk: 'tight', backupPrice: null },
       ),
       'SLC',
     );
-    expect(out.text).toBe(
-      'Standby SLC → DEN Sat, Apr 10: 3 Southwest flights land in time. Latest is WN 1234, landing 1:00pm, 3h before your 4:00pm flight.',
+    expect(lines.map((l: { text: string }) => l.text)).toEqual([
+      'Standby SLC → DEN Sat, Apr 10: take WN 1234 at 11:30am, landing 1:00pm, 3h before your 4:00pm flight. 2 later flights still connect if you are bumped.',
+      'Going: Safe. If standby fails, a Southwest seat is about $89 per person.',
+      'Standby DEN → SLC Tue, Apr 20: 1 Southwest flight. Check your return lands early enough to make one.',
+      'Coming home: Tight.',
+    ]);
+    expect(lines.map((l: { warn: boolean }) => l.warn)).toEqual([false, false, true, true]);
+  });
+
+  it('says when no later flight would connect, and warns on a risky leg', () => {
+    const [out, rating] = ui.standbyLines(
+      trip({ date: '2027-04-10', flights: 1, offDay: false, suggested: seg('SLC', 'DEN', '2027-04-10T11:30', '2027-04-10T13:00', 90, 'WN', '1234'), backups: 0, risk: 'risky', backupPrice: null }, null),
+      'SLC',
     );
-    expect(back).toEqual({
-      text: 'Standby DEN → SLC Tue, Apr 20: 1 Southwest flight. Check your return lands early enough to make one.',
-      warn: true,
-    });
+    expect(out!.text).toMatch(/No later flight connects if you are bumped\.$/);
+    expect(rating).toMatchObject({ text: 'Going: Risky.', warn: true });
+  });
+
+  it('says one later flight in the singular', () => {
+    const [out] = ui.standbyLines(
+      trip({ date: '2027-04-10', flights: 2, offDay: false, suggested: seg('SLC', 'DEN', '2027-04-10T11:30', '2027-04-10T13:00', 90, 'WN', '1234'), backups: 1, risk: 'tight', backupPrice: null }, null),
+      'SLC',
+    );
+    expect(out!.text).toMatch(/1 later flight still connects if you are bumped\.$/);
   });
 
   it('says plainly when standby has to be the day before or the day after', () => {
-    const [out, back] = ui.standbyLines(
-      trip({ date: '2027-04-09', flights: 1, offDay: true, suggested: null }, { date: '2027-04-21', flights: 2, offDay: true, suggested: null }),
+    const [out, , back] = ui.standbyLines(
+      trip({ date: '2027-04-09', flights: 1, ...offDay }, { date: '2027-04-21', flights: 2, ...offDay }),
       'SLC',
     );
-    expect(out.text).toBe('Standby SLC → DEN the day before (Fri, Apr 9): 1 Southwest flight that day.');
-    expect(back.text).toBe('Standby DEN → SLC the next day (Wed, Apr 21): 2 Southwest flights.');
+    expect(out!.text).toBe('Standby SLC → DEN the day before (Fri, Apr 9): 1 Southwest flight that day.');
+    expect(back!.text).toBe('Standby DEN → SLC the next day (Wed, Apr 21): 2 Southwest flights.');
   });
 
-  it('has no return line on a one-way trip', () => {
-    expect(ui.standbyLines(trip({ date: '2027-04-09', flights: 1, offDay: true, suggested: null }, null), 'SLC')).toHaveLength(1);
+  it('has no return lines on a one-way trip', () => {
+    expect(ui.standbyLines(trip({ date: '2027-04-09', flights: 1, ...offDay }, null), 'SLC')).toHaveLength(2);
+  });
+
+  it('leaves out the rating for results saved before there was one', () => {
+    const [, rating] = ui.standbyLines(trip({ date: '2027-04-09', flights: 1, offDay: true, suggested: null }, null), 'SLC');
+    expect(rating!.text).toBe('');
   });
 });
 
@@ -209,5 +243,64 @@ describe('needsHomeScreen', () => {
 describe('vapidKeyBytes', () => {
   it('decodes base64url without padding', () => {
     expect([...ui.vapidKeyBytes('-_8')]).toEqual([251, 255]);
+  });
+});
+
+describe('seenAgo', () => {
+  const now = Date.parse('2027-01-01T12:00:00Z');
+  const ago = (min: number) => ui.seenAgo(now - min * 60000, now);
+
+  it('says how long ago a price was fetched, in the largest sensible unit', () => {
+    expect(ago(1)).toBe('price seen just now');
+    expect(ago(2)).toBe('price seen 2 min ago');
+    expect(ago(59)).toBe('price seen 59 min ago');
+    expect(ago(60)).toBe('price seen 1 h ago');
+    expect(ago(47 * 60)).toBe('price seen 47 h ago');
+    expect(ago(48 * 60)).toBe('price seen 2 days ago');
+  });
+
+  it('says nothing for results saved before prices had a time', () => {
+    expect(ui.seenAgo(null, now)).toBe('');
+  });
+});
+
+describe('returnLine', () => {
+  it('sums up the flights home, with the landing day when it is a later one', () => {
+    const t = {
+      returnSegments: [
+        seg('LIM', 'LAX', '2027-03-20T23:50', '2027-03-21T07:50', 480, 'LA', '2478'),
+        seg('LAX', 'SLC', '2027-03-21T09:57', '2027-03-21T12:54', 117, 'DL', '1106'),
+      ],
+    } as unknown as Itinerary;
+    expect(ui.returnLine(t)).toBe('Return Sat, Mar 20: leaves LIM 11:50pm, lands SLC 12:54pm Sun, Mar 21 · 1 stop · LA, DL');
+  });
+
+  it('is empty until the flights home are known', () => {
+    expect(ui.returnLine({ returnSegments: null } as unknown as Itinerary)).toBe('');
+    expect(ui.returnLine({} as unknown as Itinerary)).toBe('');
+  });
+});
+
+describe('standby home once the flight home is known', () => {
+  const trip = (back: object) =>
+    ({
+      segments: [seg('DEN', 'MAN', '2027-04-10T16:00', '2027-04-11T07:00', 540)],
+      returnSegments: [seg('MAN', 'DEN', '2027-04-20T08:00', '2027-04-20T12:00', 600)],
+      buddy: { hub: 'DEN', out: { date: '2027-04-09', flights: 1, offDay: true, suggested: null, backups: 0, risk: 'tight', backupPrice: null }, back },
+    }) as unknown as Itinerary;
+  const wn = seg('DEN', 'SLC', '2027-04-20T15:00', '2027-04-20T16:30', 90, 'WN', '77');
+
+  it('names the flight to take and how long after landing it leaves', () => {
+    const lines = ui.standbyLines(trip({ date: '2027-04-20', flights: 2, offDay: false, suggested: wn, backups: 1, risk: 'tight', backupPrice: 79 }), 'SLC');
+    expect(lines.slice(2).map((l: { text: string }) => l.text)).toEqual([
+      'Standby DEN → SLC Tue, Apr 20: take WN 77 at 3:00pm, 3h after you land at 12:00pm. 1 later flight if you are bumped.',
+      'Coming home: Tight. If standby fails, a Southwest seat is about $79 per person.',
+    ]);
+  });
+
+  it('says so when it means a night at the hub', () => {
+    const next = { ...wn, dep: '2027-04-21T07:00' };
+    const [, , line] = ui.standbyLines(trip({ date: '2027-04-21', flights: 1, offDay: true, suggested: next, backups: 0, risk: 'tight', backupPrice: null }), 'SLC');
+    expect(line).toEqual({ text: 'Standby DEN → SLC the next day (Wed, Apr 21): take WN 77 at 7:00am, after a night in DEN. No later flight that day.', warn: true });
   });
 });

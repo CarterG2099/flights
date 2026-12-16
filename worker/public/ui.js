@@ -123,6 +123,8 @@ export function searchBody(f) {
     maxNights: rt ? num(f.maxNights) : null,
     maxStops: num(f.maxStops),
     maxHours: num(f.maxHours),
+    hideSlow: Boolean(f.hideSlow),
+    hubBufferMin: num(f.hubBufferMin),
     travelers: Number(f.travelers || 1),
     buddyPass: Boolean(f.buddyPass),
     home: list(f.home)[0] || 'SLC',
@@ -132,15 +134,41 @@ export function searchBody(f) {
   };
 }
 
+/** How many scrapers share the work; the jobs in .github/workflows/scrape.yml. */
+const SCRAPERS = 3;
+
 /**
- * Rough wall-clock time: lookups are spaced 2-5 seconds apart, runs start
- * every 10 minutes, and a big search has a smaller second pass after the first.
+ * Rough wall-clock time: a run starts within a couple of minutes, lookups
+ * take about 1.3 seconds each, some are asked twice, and the scrapers split them.
  */
 export function eta(lookups) {
-  const minutes = Math.ceil(10 + (lookups * 3.5 * 1.3) / 60);
+  const minutes = Math.ceil(2 + (lookups * 1.3 * 1.3) / 60 / SCRAPERS);
   if (minutes < 60) return `about ${minutes} min`;
   const hours = Math.round((minutes / 60) * 2) / 2;
   return `about ${hours} hour${hours === 1 ? '' : 's'}`;
+}
+
+/** "Return Tue, Apr 20: leaves 12:50am, lands 12:54pm · 1 stop · LATAM, Delta", or '' before the flights home are known. */
+export function returnLine(t) {
+  const segs = t.returnSegments;
+  if (!segs || !segs.length) return '';
+  const first = segs[0];
+  const last = segs[segs.length - 1];
+  const stops = segs.length === 1 ? 'Nonstop' : `${segs.length - 1} stop${segs.length === 2 ? '' : 's'}`;
+  const nextDay = last.arr.slice(0, 10) !== first.dep.slice(0, 10) ? ` ${day(last.arr.slice(0, 10))}` : '';
+  const airlines = [...new Set(segs.map((s) => s.airline))].join(', ');
+  return `Return ${day(first.dep.slice(0, 10))}: leaves ${first.from} ${clock(first.dep)}, lands ${last.to} ${clock(last.arr)}${nextDay} · ${stops} · ${airlines}`;
+}
+
+/** "price seen 3 h ago", from when a fare was fetched (ms) and now (ms). */
+export function seenAgo(at, now) {
+  if (!at) return '';
+  const min = Math.max(0, Math.round((now - at) / 60000));
+  if (min < 2) return 'price seen just now';
+  if (min < 60) return `price seen ${min} min ago`;
+  const hours = Math.round(min / 60);
+  if (hours < 48) return `price seen ${hours} h ago`;
+  return `price seen ${Math.round(hours / 24)} days ago`;
 }
 
 /** What to tell someone about the standby legs of a buddy-pass trip. */
@@ -152,21 +180,41 @@ export function standbyLines(t, home) {
     lines.push({ text: `Standby ${home} → ${b.hub} the day before (${day(b.out.date)}): ${outFlights} that day.`, warn: false });
   } else {
     const s = b.out.suggested;
+    const later = b.out.backups === 0 ? 'No later flight connects if you are bumped.' : `${b.out.backups} later flight${b.out.backups === 1 ? '' : 's'} still connect${b.out.backups === 1 ? 's' : ''} if you are bumped.`;
     lines.push({
-      text: `Standby ${home} → ${b.hub} ${day(b.out.date)}: ${outFlights} land in time. Latest is WN ${s.flightNo}, landing ${clock(s.arr)}, ` +
-        `${duration(minutesBetween(s.arr, t.segments[0].dep))} before your ${clock(t.segments[0].dep)} flight.`,
+      text: `Standby ${home} → ${b.hub} ${day(b.out.date)}: take WN ${s.flightNo} at ${clock(s.dep)}, landing ${clock(s.arr)}, ` +
+        `${duration(minutesBetween(s.arr, t.segments[0].dep))} before your ${clock(t.segments[0].dep)} flight. ${later}`,
       warn: false,
     });
   }
-  if (b.back) {
+  lines.push(riskLine('Going', b.out));
+  if (b.back?.suggested && t.returnSegments) {
+    const s = b.back.suggested;
+    const lands = t.returnSegments[t.returnSegments.length - 1].arr;
+    const later = b.back.backups === 0 ? 'No later flight that day.' : `${b.back.backups} later flight${b.back.backups === 1 ? '' : 's'} if you are bumped.`;
+    const when = b.back.offDay ? `the next day (${day(b.back.date)})` : day(b.back.date);
+    const gap = b.back.offDay ? `after a night in ${b.hub}` : `${duration(minutesBetween(lands, s.dep))} after you land at ${clock(lands)}`;
+    lines.push({ text: `Standby ${b.hub} → ${home} ${when}: take WN ${s.flightNo} at ${clock(s.dep)}, ${gap}. ${later}`, warn: b.back.offDay });
+    lines.push(riskLine('Coming home', b.back));
+  } else if (b.back) {
     const backFlights = `${b.back.flights} Southwest flight${b.back.flights === 1 ? '' : 's'}`;
     lines.push(
       b.back.offDay
         ? { text: `Standby ${b.hub} → ${home} the next day (${day(b.back.date)}): ${backFlights}.`, warn: true }
         : { text: `Standby ${b.hub} → ${home} ${day(b.back.date)}: ${backFlights}. Check your return lands early enough to make one.`, warn: true },
     );
+    lines.push(riskLine('Coming home', b.back));
   }
   return lines;
+}
+
+const RISK_WORDS = { safe: 'Safe', tight: 'Tight', risky: 'Risky' };
+
+/** "Going: Tight. If standby fails, a Southwest seat is about $89 per person." Legs saved before ratings existed have none. */
+function riskLine(which, leg) {
+  if (!leg.risk) return { text: '', warn: false };
+  const seat = leg.backupPrice ? ` If standby fails, a Southwest seat is about ${money(leg.backupPrice)} per person.` : '';
+  return { text: `${which}: ${RISK_WORDS[leg.risk]}.${seat}`, warn: leg.risk !== 'safe', risk: leg.risk };
 }
 
 function minutesBetween(a, b) {

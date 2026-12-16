@@ -3,11 +3,14 @@ import {
   DROP_ALERT_FRACTION,
   FRESH_MS,
   MAX_ATTEMPTS,
+  RECHECK_BUSY_LIMIT,
+  RECHECK_COOLDOWN_MS,
+  RECHECK_TOP,
   SERPAPI_MONTHLY_CAP,
   WATCH_INTERVAL_MS,
 } from './config';
 import { buildItineraries } from './itinerary';
-import { lookupKey, phase1, phase2 } from './plan';
+import { afterScouting, cashLookup, lookupKey, phase0, phase1, phase2, returnLookup, scouts, southwestLookup } from './plan';
 import type { FareOption, Itinerary, Lookup, SearchParams } from './types';
 
 export interface Notice {
@@ -28,6 +31,7 @@ export interface SearchRow {
   alerted_per_person: number | null;
   created_at: number;
   last_run_at: number | null;
+  last_recheck_at: number | null;
 }
 
 export interface LookupResult {
@@ -56,11 +60,13 @@ export async function createSearch(db: D1Database, owner: string, p: SearchParam
 
 /** Starts a fresh run. Anything another search fetched recently is reused, so a run can finish without the scraper. */
 export async function startRun(db: D1Database, id: string, p: SearchParams, now: number): Promise<Notice[]> {
+  const scouting = scouts(p) !== null;
   await db.batch([
     db.prepare('DELETE FROM search_lookups WHERE search_id = ?').bind(id),
-    db.prepare("UPDATE searches SET status = 'running', phase = 1 WHERE id = ?").bind(id),
+    db.prepare("UPDATE searches SET status = 'running', phase = ? WHERE id = ?").bind(scouting ? 0 : 1, id),
   ]);
-  await planLookups(db, id, phase1(p, isoDay(now)), 1, now);
+  if (scouting) await planLookups(db, id, phase0(p, isoDay(now)), 0, now);
+  else await planLookups(db, id, phase1(p, isoDay(now)), 1, now);
   return advance(db, id, now);
 }
 
@@ -100,7 +106,12 @@ export async function advance(db: D1Database, id: string, now: number): Promise<
     if (pending && pending.n > 0) return [];
 
     const p = JSON.parse(s.params) as SearchParams;
-    const { lookups, results } = await loadResults(db, id);
+    const { lookups, results, fetchedAt } = await loadResults(db, id);
+    if (s.phase === 0) {
+      await db.prepare('UPDATE searches SET phase = 1 WHERE id = ?').bind(id).run();
+      await planLookups(db, id, afterScouting(p, lookups, results, isoDay(now)), 1, now);
+      continue;
+    }
     if (s.phase === 1) {
       const next = phase2(p, lookups, results, isoDay(now));
       if (next.length) {
@@ -109,7 +120,19 @@ export async function advance(db: D1Database, id: string, now: number): Promise<
         continue;
       }
     }
-    return finish(db, s, p, buildItineraries(p, lookups, results), now);
+    const trips = buildItineraries(p, lookups, results, fetchedAt);
+    if (s.phase < 3) {
+      // Last, the flights home for the trips worth showing; then the results are built again with them.
+      const homeward = trips.filter((t) => t.ret !== null && t.returnSegments === null).map((t) => returnLookup(fareLookup(p, t), t.segments));
+      const already = new Set(lookups.map(lookupKey));
+      const next = homeward.filter((l) => !already.has(lookupKey(l)));
+      if (next.length) {
+        await db.prepare('UPDATE searches SET phase = 3 WHERE id = ?').bind(id).run();
+        await planLookups(db, id, next, 3, now);
+        continue;
+      }
+    }
+    return finish(db, s, p, trips, now);
   }
 }
 
@@ -146,18 +169,76 @@ async function finish(db: D1Database, s: SearchRow, p: SearchParams, trips: Itin
   return notices;
 }
 
-async function loadResults(db: D1Database, id: string): Promise<{ lookups: Lookup[]; results: Map<string, FareOption[]> }> {
+async function loadResults(
+  db: D1Database,
+  id: string,
+): Promise<{ lookups: Lookup[]; results: Map<string, FareOption[]>; fetchedAt: Map<string, number> }> {
   const rows = await db
-    .prepare('SELECT l.key, l.params, l.result FROM search_lookups sl JOIN lookups l ON l.key = sl.key WHERE sl.search_id = ?')
+    .prepare('SELECT l.key, l.params, l.result, l.fetched_at FROM search_lookups sl JOIN lookups l ON l.key = sl.key WHERE sl.search_id = ?')
     .bind(id)
-    .all<{ key: string; params: string; result: string | null }>();
+    .all<{ key: string; params: string; result: string | null; fetched_at: number | null }>();
   const lookups: Lookup[] = [];
   const results = new Map<string, FareOption[]>();
+  const fetchedAt = new Map<string, number>();
   for (const r of rows.results) {
     lookups.push(JSON.parse(r.params) as Lookup);
     results.set(r.key, r.result ? (JSON.parse(r.result) as FareOption[]) : []);
+    if (r.fetched_at !== null) fetchedAt.set(r.key, r.fetched_at);
   }
-  return { lookups, results };
+  return { lookups, results, fetchedAt };
+}
+
+/**
+ * Rechecks the prices of a finished search's best few trips, and the Southwest
+ * schedules they rest on, when someone opens it, so what they see isn't hours
+ * old. Only fetches older than FRESH_MS go back in the queue. Returns how many.
+ */
+export async function recheck(db: D1Database, id: string, now: number): Promise<{ queued: number; notices: Notice[] }> {
+  const none = { queued: 0, notices: [] };
+  const s = await getSearch(db, id);
+  if (!s || s.status !== 'done' || !s.results) return none;
+  if (s.last_recheck_at !== null && now - s.last_recheck_at < RECHECK_COOLDOWN_MS) return none;
+  const busy = await db.prepare("SELECT COUNT(*) AS n FROM lookups WHERE status IN ('queued', 'claimed')").first<{ n: number }>();
+  if ((busy?.n ?? 0) > RECHECK_BUSY_LIMIT) return none;
+
+  const p = JSON.parse(s.params) as SearchParams;
+  const wanted: Lookup[] = [];
+  for (const t of (JSON.parse(s.results) as Itinerary[]).slice(0, RECHECK_TOP)) {
+    wanted.push(fareLookup(p, t));
+    if (t.ret) wanted.push(returnLookup(fareLookup(p, t), t.segments));
+    if (t.buddy) {
+      wanted.push(southwestLookup(p.home, t.buddy.hub, t.buddy.out.date));
+      if (t.buddy.back) wanted.push(southwestLookup(t.buddy.hub, p.home, t.buddy.back.date));
+    }
+  }
+  const today = isoDay(now);
+  const keys = [...new Set(wanted.filter((l) => l.date >= today).map(lookupKey))];
+  const stale = new Set<string>();
+  if (keys.length) {
+    const rows = await db
+      .prepare(`SELECT key FROM lookups WHERE key IN (${keys.map(() => '?').join(',')}) AND status IN ('done', 'failed') AND fetched_at < ?`)
+      .bind(...keys, now - FRESH_MS)
+      .all<{ key: string }>();
+    for (const r of rows.results) stale.add(r.key);
+  }
+  const lookups = dedupeByKey(wanted.filter((l) => stale.has(lookupKey(l))));
+  if (!lookups.length) {
+    await db.prepare('UPDATE searches SET last_recheck_at = ? WHERE id = ?').bind(now, id).run();
+    return none;
+  }
+  // The second pass's place in the flow: once these are in, the results are rebuilt, and a watch can alert.
+  await db.prepare("UPDATE searches SET status = 'running', phase = 2, last_recheck_at = ? WHERE id = ?").bind(now, id).run();
+  await planLookups(db, id, lookups, 2, now);
+  return { queued: lookups.length, notices: await advance(db, id, now) };
+}
+
+/** The fare lookup a trip came from. */
+function fareLookup(p: SearchParams, t: Itinerary): Lookup {
+  return cashLookup(p, t.from, t.to, { depart: t.depart, ret: t.ret });
+}
+
+function dedupeByKey(ls: Lookup[]): Lookup[] {
+  return [...new Map(ls.map((l) => [lookupKey(l), l])).values()];
 }
 
 export async function getSearch(db: D1Database, id: string): Promise<SearchRow | null> {
@@ -213,9 +294,13 @@ export async function claimWork(
   now: number,
 ): Promise<{ lookups: (Lookup & { key: string })[]; serpapiRemaining: number; notices: Notice[] }> {
   const notices: Notice[] = [];
+  // Several scrapers claim at once, so each step below takes its rows in one statement:
+  // a watch that is due, or a lookup, goes to whichever scraper gets there first.
   const due = await db
     .prepare(
-      "SELECT id, params FROM searches WHERE status = 'done' AND json_extract(params, '$.watch') = 1 AND last_run_at < ?",
+      `UPDATE searches SET status = 'running'
+       WHERE status = 'done' AND json_extract(params, '$.watch') = 1 AND last_run_at < ?
+       RETURNING id, params`,
     )
     .bind(now - WATCH_INTERVAL_MS)
     .all<{ id: string; params: string }>();
@@ -228,16 +313,17 @@ export async function claimWork(
 
   const rows = await db
     .prepare(
-      `SELECT key, params FROM lookups
-       WHERE status = 'queued' OR (status = 'claimed' AND claimed_at < ?)
-       ORDER BY queued_at LIMIT ?`,
+      `UPDATE lookups SET status = 'claimed', claimed_at = ?1
+       WHERE key IN (
+         SELECT key FROM lookups
+         WHERE status = 'queued' OR (status = 'claimed' AND claimed_at < ?2)
+         ORDER BY queued_at LIMIT ?3
+       )
+       RETURNING key, params, queued_at`,
     )
-    .bind(now - CLAIM_TIMEOUT_MS, limit)
-    .all<{ key: string; params: string }>();
-  const claims = rows.results.map((r) =>
-    db.prepare("UPDATE lookups SET status = 'claimed', claimed_at = ? WHERE key = ?").bind(now, r.key),
-  );
-  for (let i = 0; i < claims.length; i += CHUNK) await db.batch(claims.slice(i, i + CHUNK));
+    .bind(now, now - CLAIM_TIMEOUT_MS, limit)
+    .all<{ key: string; params: string; queued_at: number }>();
+  rows.results.sort((a, b) => a.queued_at - b.queued_at);
 
   const used = await db
     .prepare('SELECT calls FROM serpapi_usage WHERE month = ?')
@@ -251,43 +337,6 @@ export async function claimWork(
 }
 
 /** Saves what the scraper found. A lookup that keeps failing is given up on so its searches can still finish. */
-/**
- * SQL that is true when some lookup from `side` ('from' or 'to') of the lookup `ref`
- * has come back with fares: trips at that airport are sold.
- */
-function sells(side: 'from' | 'to', ref: string): string {
-  return `EXISTS (SELECT 1 FROM lookups d WHERE d.status = 'done' AND d.result <> '[]'
-            AND json_extract(d.params, '$.${side}') = json_extract(${ref}.params, '$.${side}'))`;
-}
-
-/**
- * Whether an empty answer for this lookup looks like a hiccup: both its airports
- * have fares on other routes, so Google ought to be able to price this one too.
- */
-async function suspicious(db: D1Database, key: string): Promise<boolean> {
-  const row = await db
-    .prepare(`SELECT ${sells('from', 'l')} AND ${sells('to', 'l')} AS s FROM lookups l WHERE l.key = ?`)
-    .bind(key)
-    .first<{ s: number }>();
-  return row?.s === 1;
-}
-
-/**
- * Puts back in the queue the empty answers that now look suspicious, for searches
- * still running. Each still stops at MAX_ATTEMPTS tries in all.
- */
-async function reopenSuspicious(db: D1Database, now: number): Promise<void> {
-  await db
-    .prepare(
-      `UPDATE lookups SET status = 'queued', queued_at = ?, result = NULL, fetched_at = NULL
-       WHERE status = 'failed' AND attempts < ?
-         AND key IN (SELECT sl.key FROM search_lookups sl JOIN searches s ON s.id = sl.search_id WHERE s.status = 'running')
-         AND ${sells('from', 'lookups')} AND ${sells('to', 'lookups')}`,
-    )
-    .bind(now, MAX_ATTEMPTS)
-    .run();
-}
-
 export async function ingest(db: D1Database, results: LookupResult[], serpapiCalls: number, now: number): Promise<Notice[]> {
   const found = results.filter((r) => r.ok);
   const stmts: D1PreparedStatement[] = found.map((r) =>
@@ -306,11 +355,11 @@ export async function ingest(db: D1Database, results: LookupResult[], serpapiCal
   }
   for (let i = 0; i < stmts.length; i += CHUNK) await db.batch(stmts.slice(i, i + CHUNK));
 
-  // After the fares above are saved, so they count when judging the empty answers.
   const failures: D1PreparedStatement[] = [];
   for (const r of results.filter((x) => !x.ok)) {
-    // An empty answer that doesn't look like a hiccup is taken at its word; anything else gets three tries.
-    const tries = r.noFares === true && !(await suspicious(db, r.key)) ? 1 : MAX_ATTEMPTS;
+    // A page listing no flights is taken at its word: asking again never turned one up.
+    // Errors and blocks do clear up, so they get three tries.
+    const tries = r.noFares === true ? 1 : MAX_ATTEMPTS;
     failures.push(
       db
         .prepare(
@@ -325,7 +374,6 @@ export async function ingest(db: D1Database, results: LookupResult[], serpapiCal
     );
   }
   for (let i = 0; i < failures.length; i += CHUNK) await db.batch(failures.slice(i, i + CHUNK));
-  if (found.some((r) => (r.options ?? []).length > 0)) await reopenSuspicious(db, now);
 
   const touched = new Set<string>();
   for (let i = 0; i < results.length; i += CHUNK) {

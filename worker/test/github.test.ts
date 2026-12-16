@@ -66,8 +66,10 @@ describe('hasWork', () => {
 
   it('is true when a watched search is due to run again', async () => {
     await createSearch(env.DB, 'carter@example.com', params({ buddyPass: false, watch: true }), T0);
-    const work = await claimWork(env.DB, 500, T0);
-    await ingest(env.DB, work.lookups.map((l) => ({ key: l.key, ok: true, source: 'scraper', options: [nonstop(900, l.from, l.to, `${l.date}T12:00`)] })), 0, T0);
+    for (let step = 0; step < 2; step++) {
+      const work = await claimWork(env.DB, 500, T0); // the fare, then the flights home
+      await ingest(env.DB, work.lookups.map((l) => ({ key: l.key, ok: true, source: 'scraper', options: [nonstop(900, l.from, l.to, `${l.date}T12:00`)] })), 0, T0);
+    }
     expect(await hasWork(env.DB, T0 + 60_000)).toBe(false);
     expect(await hasWork(env.DB, T0 + WATCH_INTERVAL_MS + 1)).toBe(true);
   });

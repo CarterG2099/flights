@@ -1,6 +1,6 @@
 import { picker } from './picker.js';
 import { whereIs } from './places.js';
-import { addDays, DAYS, day, duration, esc, eta, money, needsHomeScreen, searchBody, standbyLines, upcomingMonths, vapidKeyBytes, whenText } from './ui.js';
+import { addDays, DAYS, day, duration, esc, eta, money, needsHomeScreen, returnLine, searchBody, seenAgo, standbyLines, upcomingMonths, vapidKeyBytes, whenText } from './ui.js';
 
 const app = document.getElementById('app');
 let me = null;
@@ -160,6 +160,7 @@ async function renderForm() {
           <div class="field"><label>Max hours <span class="hint">each way</span></label><input type="number" name="maxHours" min="1" max="60" placeholder="Any"></div>
           <div class="field"><label>Travelers</label><input type="number" name="travelers" value="2" min="1" max="9"></div>
         </div>
+        <label class="toggle"><input type="checkbox" name="hideSlow" checked> Hide very slow trips <span class="hint">over twice the route's fastest, or more than one night in a layover</span></label>
       </fieldset>
 
       <fieldset><legend>Buddy pass</legend>
@@ -167,6 +168,7 @@ async function renderForm() {
         <div id="buddy-fields" class="grid">
           <div class="field"><label>Home</label><div id="home"></div></div>
           <div class="field" style="grid-column: span 2"><label>Southwest cities to try</label><div id="hubs"></div></div>
+          <div class="field"><label>Time at the hub <span class="hint">minutes between the Southwest and the paid flight, each way</span></label><input type="number" name="hubBufferMin" value="60" min="0" max="720"></div>
         </div>
       </fieldset>
 
@@ -204,6 +206,7 @@ async function renderForm() {
       home: home.value,
       hubs: hubs.value,
       buddyPass: fd.has('buddyPass'),
+      hideSlow: fd.has('hideSlow'),
       watch: fd.has('watch'),
     });
   };
@@ -280,6 +283,7 @@ function tripCard(t, s, data) {
   const stops = t.stops === 0 ? 'Nonstop' : `${t.stops} stop${t.stops === 1 ? '' : 's'}`;
   const standby = t.buddy
     ? `<div class="standby">${standbyLines(t, s.params.home)
+        .filter((l) => l.text)
         .map((l) => `<div class="${l.warn ? 'warn' : ''}">${esc(l.text)}</div>`)
         .join('')}</div>`
     : '';
@@ -291,16 +295,23 @@ function tripCard(t, s, data) {
     ${from || to ? `<div class="where">${esc(from || t.from)} → <strong>${esc(to || t.to)}</strong></div>` : ''}
     <div class="row muted small">
       <span>${dates} · ${esc(t.airlines.join(', '))} · ${stops} · ${duration(t.durationMin)}</span>
-      <span>${money(t.perPerson)} / person</span>
+      <span>${money(t.perPerson)} / person${t.fetchedAt ? ` · ${seenAgo(t.fetchedAt, Date.now())}` : ''}</span>
     </div>
-    ${t.savings > 0 ? `<div class="save">Saves ${money(t.savings)} over buying from your own airports</div>` : ''}
+    ${returnLine(t) ? `<div class="muted small">${esc(returnLine(t))}</div>` : ''}
+    ${t.hiddenCheaper ? `<div class="muted small">A slower trip for ${money(t.hiddenCheaper.perPerson)} / person (${duration(t.hiddenCheaper.durationMin)} each way) is hidden.</div>` : ''}
+    ${t.savings > 0 ? `<div class="save">Saves ${money(t.savings)} over buying a ticket there from your own airports</div>` : ''}
     ${standby}
     <div style="margin-top:10px"><a class="button secondary" href="${esc(t.googleUrl)}" target="_blank" rel="noopener">Open in Google Flights</a></div>
   </div>`;
 }
 
-async function renderSearch(id) {
-  const [s, data] = await Promise.all([api(`/api/searches/${id}`), placesData()]);
+async function renderSearch(id, opened = true) {
+  let [s, data] = await Promise.all([api(`/api/searches/${id}`), placesData()]);
+  // Opening a finished search rechecks its best few prices if they're old; the server decides.
+  if (opened && s.status === 'done' && s.results.length) {
+    const { queued } = await api(`/api/searches/${id}/recheck`, { method: 'POST' }).catch(() => ({ queued: 0 }));
+    if (queued) s = await api(`/api/searches/${id}`);
+  }
   const p = s.params;
   const running = s.status === 'running';
   const pct = s.progress.total ? Math.round((s.progress.done / s.progress.total) * 100) : 0;
@@ -312,7 +323,7 @@ async function renderSearch(id) {
     <p class="muted small">${p.travelers} traveler${p.travelers === 1 ? '' : 's'} · ${esc(whenText(p))}
       ${s.lastRunAt ? ` · checked ${new Date(s.lastRunAt).toLocaleString()}` : ''}
       ${p.watch ? '<span class="tag watch">Watching</span>' : ''}</p>
-    ${running ? `<div class="card"><div class="row"><strong>${s.phase === 1 ? 'Checking every route' : 'Trying nearby dates and Southwest schedules'}</strong>
+    ${running ? `<div class="card"><div class="row"><strong>${s.rechecking ? 'Rechecking the best prices' : s.phase === 0 ? 'Finding which places have flights' : s.phase === 1 ? 'Checking every route' : s.phase === 2 ? 'Trying nearby dates and Southwest schedules' : 'Finding the flights home'}</strong>
         <span class="muted small">${s.progress.done} of ${s.progress.total}</span></div>
         <progress max="100" value="${pct}"></progress>
         <p class="muted small">This keeps going if you close the page. With notifications on, you'll get one when it's done.</p></div>` : ''}
@@ -330,7 +341,7 @@ async function renderSearch(id) {
     await api(`/api/searches/${id}/rerun`, { method: 'POST' });
     route();
   };
-  if (running) poll = setTimeout(() => renderSearch(id).catch(showError), 15000);
+  if (running) poll = setTimeout(() => renderSearch(id, false).catch(showError), 15000);
 }
 
 // ---------- routing ----------

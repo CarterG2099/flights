@@ -4,8 +4,10 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { useAccessKeys } from '../src/auth';
 import type { Env } from '../src/env';
 import worker from '../src/index';
+import { FRESH_MS } from '../src/config';
 import { sendNotices } from '../src/push';
-import { nonstop } from './fixtures';
+import { claimWork, createSearch, ingest } from '../src/store';
+import { nonstop, params } from './fixtures';
 
 let sign: (email: string, aud?: string) => Promise<string>;
 
@@ -110,6 +112,39 @@ describe('searches', () => {
     const { id } = (await (await call('/api/searches', { method: 'POST', as: CARTER, body: JSON.stringify(search) })).json()) as { id: string };
     expect((await call(`/api/searches/${id}/rerun`, { method: 'POST', as: CARTER })).status).toBe(409);
   });
+
+  it('rechecks old prices when a finished search is opened, and shows that it is rechecking', async () => {
+    const then = Date.now() - FRESH_MS - 60_000;
+    const { id } = await createSearch(env.DB, CARTER, params({ buddyPass: false }), then);
+    for (let step = 0; step < 2; step++) {
+      const work = await claimWork(env.DB, 500, then); // the fare, then the flights home
+      await ingest(env.DB, work.lookups.map((l) => ({ key: l.key, ok: true, source: 'scraper', options: [nonstop(900, l.from, l.to, `${l.date}T12:00`)] })), 0, then);
+    }
+
+    const res = await call(`/api/searches/${id}/recheck`, { method: 'POST', as: MOM }); // anyone in the family can open it
+    expect(await res.json()).toEqual({ queued: 2 }); // the fare and its flights home
+    expect(await (await call(`/api/searches/${id}`, { as: CARTER })).json()).toMatchObject({ status: 'running', rechecking: true });
+    expect(await (await call(`/api/searches/${id}/recheck`, { method: 'POST', as: CARTER })).json()).toEqual({ queued: 0 });
+  });
+
+  it('does not call a fresh run a recheck, even after one', async () => {
+    const { id } = (await (await call('/api/searches', { method: 'POST', as: CARTER, body: JSON.stringify(search) })).json()) as { id: string };
+    expect(await (await call(`/api/searches/${id}`, { as: CARTER })).json()).toMatchObject({ status: 'running', rechecking: false });
+
+    // Finished long ago, rechecked, finished again, then run afresh.
+    const then = Date.now() - FRESH_MS - 60_000;
+    const answer = async (at: number) => {
+      const work = await claimWork(env.DB, 500, at);
+      await ingest(env.DB, work.lookups.map((l) => ({ key: l.key, ok: true, source: 'scraper', options: [nonstop(900, l.from, l.to, `${l.date}T12:00`)] })), 0, at);
+    };
+    await env.DB.prepare('UPDATE lookups SET fetched_at = ?').bind(then).run();
+    while ((await (await call(`/api/searches/${id}`, { as: CARTER })).json() as { status: string }).status === 'running') await answer(then);
+    await call(`/api/searches/${id}/recheck`, { method: 'POST', as: CARTER });
+    await answer(Date.now());
+    await env.DB.prepare('UPDATE lookups SET fetched_at = ?').bind(then).run();
+    expect((await call(`/api/searches/${id}/rerun`, { method: 'POST', as: CARTER })).status).toBe(200);
+    expect(await (await call(`/api/searches/${id}`, { as: CARTER })).json()).toMatchObject({ status: 'running', rechecking: false });
+  });
 });
 
 describe('scraper endpoints', () => {
@@ -135,9 +170,21 @@ describe('scraper endpoints', () => {
     const saved = await call('/api/scraper/results', { method: 'POST', token: 'test-scraper-token', body: JSON.stringify({ results }) });
     expect(await saved.json()).toEqual({ saved: 1 });
 
-    const detail = (await (await call(`/api/searches/${id}`, { as: CARTER })).json()) as { status: string; results: { total: number }[] };
+    // Then the flights home for that outbound.
+    const home = (await (await call('/api/scraper/work?limit=10', { token: 'test-scraper-token' })).json()) as {
+      lookups: { key: string; kind: string; via: string }[];
+    };
+    expect(home.lookups).toMatchObject([{ kind: 'back', via: 'DL100' }]);
+    const back = [{ key: home.lookups[0]!.key, ok: true, source: 'scraper', options: [nonstop(900, 'MAN', 'SLC', '2099-04-20T11:00')] }];
+    await call('/api/scraper/results', { method: 'POST', token: 'test-scraper-token', body: JSON.stringify({ results: back }) });
+
+    const detail = (await (await call(`/api/searches/${id}`, { as: CARTER })).json()) as {
+      status: string;
+      results: { total: number; returnSegments: { from: string; dep: string }[] }[];
+    };
     expect(detail.status).toBe('done');
     expect(detail.results[0]!.total).toBe(900);
+    expect(detail.results[0]!.returnSegments).toMatchObject([{ from: 'MAN', dep: '2099-04-20T11:00' }]);
   });
 
   it('reject a malformed results body', async () => {

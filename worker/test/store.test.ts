@@ -1,7 +1,7 @@
 import { env } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { CLAIM_TIMEOUT_MS, SERPAPI_MONTHLY_CAP, WATCH_INTERVAL_MS } from '../src/config';
-import { claimWork, createSearch, deleteSearch, getSearch, ingest, progress, type LookupResult } from '../src/store';
+import { CLAIM_TIMEOUT_MS, FRESH_MS, RECHECK_BUSY_LIMIT, RECHECK_COOLDOWN_MS, RECHECK_TOP, SERPAPI_MONTHLY_CAP, WATCH_INTERVAL_MS } from '../src/config';
+import { claimWork, createSearch, deleteSearch, getSearch, ingest, progress, recheck, type LookupResult } from '../src/store';
 import type { FareOption, Itinerary, Lookup } from '../src/types';
 import { exact, nonstop, params, southwest } from './fixtures';
 
@@ -14,15 +14,31 @@ beforeEach(async () => {
   );
 });
 
-/** Stands in for the scraper: claims a batch and answers every lookup with `answer`. */
+/** The flights home for any trip: back at the hub at noon on the return date. */
+function homeward(l: Lookup): FareOption[] {
+  return [nonstop(1, l.to, l.from, `${l.ret}T08:00`, 240)];
+}
+
+/**
+ * Stands in for the scraper: claims a batch and answers every lookup with
+ * `answer`. Like the real one, it keeps going for the flights home a search
+ * asks for last, answering those with `homeward`.
+ */
 async function scrape(now: number, answer: (l: Lookup) => FareOption[] | null, serpapiCalls = 0) {
+  const respond = (ls: (Lookup & { key: string })[], with_: (l: Lookup) => FareOption[] | null): LookupResult[] =>
+    ls.map((l) => {
+      const options = with_(l);
+      return options === null ? { key: l.key, ok: false } : { key: l.key, ok: true, source: 'scraper', options };
+    });
   const work = await claimWork(env.DB, 500, now);
-  const results: LookupResult[] = work.lookups.map((l) => {
-    const options = answer(l);
-    return options === null ? { key: l.key, ok: false } : { key: l.key, ok: true, source: 'scraper', options };
-  });
-  const notices = await ingest(env.DB, results, serpapiCalls, now);
-  return { work, notices: [...work.notices, ...notices] };
+  const notices = [...work.notices, ...(await ingest(env.DB, respond(work.lookups, answer), serpapiCalls, now))];
+  for (;;) {
+    const queued = await env.DB.prepare("SELECT COUNT(*) AS n FROM lookups WHERE status = 'queued' AND json_extract(params, '$.kind') = 'back'").first<{ n: number }>();
+    if (!queued?.n) break;
+    const more = await claimWork(env.DB, 500, now);
+    notices.push(...more.notices, ...(await ingest(env.DB, respond(more.lookups, homeward), 0, now)));
+  }
+  return { work, notices };
 }
 
 /** Fares for the Manchester example: SLC is expensive, Denver is cheap, Southwest flies SLC<->DEN every day. */
@@ -42,6 +58,20 @@ async function results(id: string): Promise<Itinerary[]> {
 }
 
 describe('a search from start to finish', () => {
+  it('scouts from two airports first when it starts from many, then fills in only where there are fares', async () => {
+    const p = params({ hubs: ['DEN', 'LAX', 'PHX'], destinations: ['LIM', 'BAQ'] });
+    const { id } = await createSearch(env.DB, OWNER, p, T0);
+    expect((await getSearch(env.DB, id))!.phase).toBe(0);
+
+    const scouted = await scrape(T0, (l) => (l.to === 'LIM' ? [nonstop(700, l.from, l.to, `${l.date}T16:00`)] : []));
+    expect(scouted.work.lookups.map((l) => `${l.from}>${l.to}`).sort()).toEqual(['LAX>BAQ', 'LAX>LIM', 'SLC>BAQ', 'SLC>LIM']);
+    expect((await getSearch(env.DB, id))!.phase).toBe(1);
+
+    const rest = await claimWork(env.DB, 500, T0);
+    expect(rest.lookups.map((l) => `${l.from}>${l.to}`).sort()).toEqual(['DEN>LIM', 'PHX>LIM']);
+  });
+
+
   it('samples dates, then the rest and Southwest schedules, then ranks the buddy trip first', async () => {
     const { id, notices: atStart } = await createSearch(env.DB, OWNER, params({ leave: exact('2027-04-10', 2) }), T0);
     expect(atStart).toEqual([]);
@@ -68,10 +98,41 @@ describe('a search from start to finish', () => {
     const s = await getSearch(env.DB, id);
     expect(s).toMatchObject({ status: 'done', best_per_person: 600, alerted_per_person: 600, last_run_at: T0 });
     const [best] = await results(id);
-    expect(best).toMatchObject({ kind: 'buddy', from: 'DEN', total: 1200, savings: 1600 });
+    expect(best).toMatchObject({ kind: 'buddy', from: 'DEN', total: 1200, savings: 1600, fetchedAt: T0 });
     expect(await progress(env.DB, id)).toEqual({ done: expect.any(Number), total: expect.any(Number) });
     const pr = await progress(env.DB, id);
     expect(pr.done).toBe(pr.total);
+  });
+
+  it('fetches the flights home last, for the trips worth showing, and skips that on one-way trips', async () => {
+    const { id } = await createSearch(env.DB, OWNER, params({ buddyPass: false }), T0);
+    const fare = await claimWork(env.DB, 500, T0);
+    await ingest(env.DB, fare.lookups.map((l) => ({ key: l.key, ok: true, source: 'scraper', options: [nonstop(900, l.from, l.to, `${l.date}T09:00`)] })), 0, T0);
+    expect(await getSearch(env.DB, id)).toMatchObject({ status: 'running', phase: 3 });
+    const home = await claimWork(env.DB, 500, T0);
+    expect(home.lookups).toMatchObject([{ kind: 'back', from: 'SLC', to: 'MAN', via: 'DL100' }]);
+    await ingest(env.DB, home.lookups.map((l) => ({ key: l.key, ok: true, source: 'scraper', options: homeward(l) })), 0, T0);
+    expect((await getSearch(env.DB, id))!.status).toBe('done');
+    expect((await results(id))[0]!.returnSegments).toMatchObject([{ from: 'MAN', to: 'SLC', arr: '2027-04-20T12:00' }]);
+
+    const oneWay = await createSearch(env.DB, OWNER, params({ buddyPass: false, tripType: 'ow', ret: null, leave: exact('2027-05-01') }), T0);
+    const ow = await claimWork(env.DB, 500, T0);
+    await ingest(env.DB, ow.lookups.map((l) => ({ key: l.key, ok: true, source: 'scraper', options: [nonstop(500, l.from, l.to, `${l.date}T09:00`)] })), 0, T0);
+    expect((await getSearch(env.DB, oneWay.id))!.status).toBe('done');
+  });
+
+  it('finishes without the flights home when Google will not show them', async () => {
+    const { id } = await createSearch(env.DB, OWNER, params({ buddyPass: false }), T0);
+    await scrape(T0, () => [nonstop(900, 'SLC', 'MAN', '2027-04-10T09:00')]);
+    // The scrape helper answered the flights home; a search whose return lookup fails still finishes.
+    const { id: other } = await createSearch(env.DB, OWNER, params({ buddyPass: false, leave: exact('2027-06-01'), ret: exact('2027-06-10') }), T0);
+    const fare = await claimWork(env.DB, 500, T0);
+    await ingest(env.DB, fare.lookups.map((l) => ({ key: l.key, ok: true, source: 'scraper', options: [nonstop(900, l.from, l.to, `${l.date}T09:00`)] })), 0, T0);
+    const home = await claimWork(env.DB, 500, T0);
+    await ingest(env.DB, home.lookups.map((l) => ({ key: l.key, ok: false, noFares: true })), 0, T0);
+    expect((await getSearch(env.DB, other))!.status).toBe('done');
+    expect((await results(other))[0]).toMatchObject({ total: 1800, returnSegments: null });
+    expect((await getSearch(env.DB, id))!.status).toBe('done');
   });
 
   it('reuses fares another search fetched recently and finishes without the scraper', async () => {
@@ -112,87 +173,18 @@ describe('a search from start to finish', () => {
     const fares = (key: string, from: string, to: string): LookupResult => ({ key, ok: true, source: 'scraper', options: [nonstop(900, from, to, '2027-04-10T12:00')] });
     const empty = (key: string): LookupResult => ({ key, ok: false, noFares: true });
 
-    it('is recorded as no flights at once when neither airport has fares anywhere yet', async () => {
-      await createSearch(env.DB, OWNER, twoByTwo(), T0);
-      const k = await claimAll();
-      await ingest(env.DB, [empty(k['BOI>MAN']!)], 0, T0);
-      expect(await row(k['BOI>MAN']!)).toMatchObject({ status: 'failed', attempts: 1, result: '[]', fetched_at: T0 });
-    });
-
-    it('is recorded as no flights at once when only one of its airports has fares', async () => {
-      await createSearch(env.DB, OWNER, twoByTwo(), T0);
-      const k = await claimAll();
-      await ingest(env.DB, [fares(k['SLC>MAN']!, 'SLC', 'MAN')], 0, T0);
-      await ingest(env.DB, [empty(k['BOI>MAN']!), empty(k['SLC>LHR']!)], 0, T0);
-      expect((await row(k['BOI>MAN']!)).status).toBe('failed'); // MAN sells, BOI doesn't yet
-      expect((await row(k['SLC>LHR']!)).status).toBe('failed'); // SLC sells, LHR doesn't yet
-    });
-
-    it('is retried, up to three tries, when both its airports have fares on other routes', async () => {
+    it('is recorded as no flights at once, even when both its airports have fares on other routes', async () => {
       await createSearch(env.DB, OWNER, twoByTwo(), T0);
       const k = await claimAll();
       await ingest(env.DB, [fares(k['SLC>MAN']!, 'SLC', 'MAN'), fares(k['BOI>LHR']!, 'BOI', 'LHR')], 0, T0);
-      await ingest(env.DB, [empty(k['SLC>LHR']!)], 0, T0);
-      expect(await row(k['SLC>LHR']!)).toMatchObject({ status: 'queued', attempts: 1 });
-      for (let i = 0; i < 2; i++) {
-        await claimWork(env.DB, 500, T0);
-        await ingest(env.DB, [empty(k['SLC>LHR']!)], 0, T0);
-      }
-      expect(await row(k['SLC>LHR']!)).toMatchObject({ status: 'failed', attempts: 3, result: '[]' });
-      // Three tries is the most it ever gets, even if more fares turn up.
-      await ingest(env.DB, [fares(k['BOI>MAN']!, 'BOI', 'MAN')], 0, T0);
-      expect(await row(k['SLC>LHR']!)).toMatchObject({ status: 'failed', attempts: 3 });
-    });
-
-    it('does not count an answer that came back with no flights as fares', async () => {
-      await createSearch(env.DB, OWNER, twoByTwo(), T0);
-      const k = await claimAll();
-      const none = (key: string): LookupResult => ({ key, ok: true, source: 'scraper', options: [] });
-      await ingest(env.DB, [none(k['SLC>MAN']!), none(k['BOI>LHR']!), empty(k['SLC>LHR']!)], 0, T0);
+      await ingest(env.DB, [empty(k['SLC>LHR']!)], 0, T0 + 1000);
+      expect(await row(k['SLC>LHR']!)).toMatchObject({ status: 'failed', attempts: 1, result: '[]', fetched_at: T0 + 1000 });
+      // Later fares elsewhere don't send it back for another try.
+      await ingest(env.DB, [fares(k['BOI>MAN']!, 'BOI', 'MAN')], 0, T0 + 2000);
       expect((await row(k['SLC>LHR']!)).status).toBe('failed');
     });
 
-    it('counts fares that arrive in the same batch', async () => {
-      await createSearch(env.DB, OWNER, twoByTwo(), T0);
-      const k = await claimAll();
-      await ingest(env.DB, [empty(k['SLC>LHR']!), fares(k['SLC>MAN']!, 'SLC', 'MAN'), fares(k['BOI>LHR']!, 'BOI', 'LHR')], 0, T0);
-      expect(await row(k['SLC>LHR']!)).toMatchObject({ status: 'queued', attempts: 1 });
-    });
-
-    it('goes back in the queue when fares turn up later for both its airports', async () => {
-      await createSearch(env.DB, OWNER, twoByTwo(), T0);
-      const k = await claimAll();
-      await ingest(env.DB, [empty(k['BOI>MAN']!)], 0, T0);
-      await ingest(env.DB, [fares(k['SLC>MAN']!, 'SLC', 'MAN')], 0, T0 + 1000);
-      expect((await row(k['BOI>MAN']!)).status).toBe('failed'); // only MAN has fares so far
-      await ingest(env.DB, [fares(k['BOI>LHR']!, 'BOI', 'LHR')], 0, T0 + 2000);
-      expect(await row(k['BOI>MAN']!)).toMatchObject({ status: 'queued', attempts: 1, result: null, fetched_at: null });
-      expect((await claimWork(env.DB, 500, T0 + 3000)).lookups.map((l) => l.key)).toContain(k['BOI>MAN']);
-    });
-
-    it('waits for both airports whichever turns up first', async () => {
-      await createSearch(env.DB, OWNER, twoByTwo(), T0);
-      const k = await claimAll();
-      await ingest(env.DB, [empty(k['BOI>MAN']!)], 0, T0);
-      await ingest(env.DB, [fares(k['BOI>LHR']!, 'BOI', 'LHR')], 0, T0 + 1000);
-      expect((await row(k['BOI>MAN']!)).status).toBe('failed'); // only BOI has fares so far
-      await ingest(env.DB, [fares(k['SLC>MAN']!, 'SLC', 'MAN')], 0, T0 + 2000);
-      expect((await row(k['BOI>MAN']!)).status).toBe('queued');
-    });
-
-    it('is not reopened for a search that has already finished', async () => {
-      // Other dates, so the later search doesn't share this lookup.
-      const first = await createSearch(env.DB, OWNER, params({ buddyPass: false, origins: ['BOI'], destinations: ['MAN'], leave: exact('2027-05-01'), ret: exact('2027-05-10') }), T0);
-      const k = await claimAll();
-      await ingest(env.DB, [empty(k['BOI>MAN']!)], 0, T0);
-      expect((await getSearch(env.DB, first.id))!.status).toBe('done');
-      await createSearch(env.DB, OWNER, twoByTwo(), T0 + 1000);
-      const k2 = await claimAll(T0 + 1000);
-      await ingest(env.DB, [fares(k2['SLC>MAN']!, 'SLC', 'MAN'), fares(k2['BOI>LHR']!, 'BOI', 'LHR')], 0, T0 + 2000);
-      expect((await row(k['BOI>MAN']!)).status).toBe('failed');
-    });
-
-    it('keeps three tries for other failures', async () => {
+    it('keeps three tries for other failures, such as an error page from Google', async () => {
       await createSearch(env.DB, OWNER, twoByTwo(), T0);
       const k = await claimAll();
       await ingest(env.DB, [{ key: k['BOI>MAN']!, ok: false }], 0, T0);
@@ -281,5 +273,110 @@ describe('SerpApi budget', () => {
     await scrape(T0, () => [], 3);
     expect((await claimWork(env.DB, 1, T0)).serpapiRemaining).toBe(SERPAPI_MONTHLY_CAP - 3);
     expect((await claimWork(env.DB, 1, Date.parse('2027-02-01T00:00:00Z'))).serpapiRemaining).toBe(SERPAPI_MONTHLY_CAP);
+  });
+});
+
+describe('rechecking when a search is opened', () => {
+  const STALE = T0 + FRESH_MS + 1;
+
+  /** The Manchester search, run to the end at T0. */
+  async function finished(over = {}) {
+    const { id } = await createSearch(env.DB, OWNER, params(over), T0);
+    while ((await getSearch(env.DB, id))!.status === 'running') await scrape(T0, manchester());
+    return id;
+  }
+
+  it("re-queues the best trips' fares and the Southwest schedules they rest on, then rebuilds the results", async () => {
+    const id = await finished();
+    const before = await results(id);
+    const { queued } = await recheck(env.DB, id, STALE);
+    expect((await getSearch(env.DB, id))).toMatchObject({ status: 'running', phase: 2, last_recheck_at: STALE });
+
+    const work = await claimWork(env.DB, 500, STALE);
+    expect(work.lookups).toHaveLength(queued);
+    const buddy = before.find((t) => t.kind === 'buddy')!;
+    const asked = work.lookups.map((l) => `${l.kind === 'back' ? 'home' : (l.airline ?? 'cash')} ${l.from}>${l.to}@${l.date}`);
+    expect(asked).toContain(`cash DEN>MAN@${buddy.depart}`);
+    expect(asked).toContain(`WN SLC>DEN@${buddy.buddy!.out.date}`);
+    expect(asked).toContain(`WN DEN>SLC@${buddy.buddy!.back!.date}`);
+    expect(asked).toContain(`home DEN>MAN@${buddy.depart}`);
+    // Only what the shown trips rest on: nothing like a whole new run.
+    expect(queued).toBeLessThanOrEqual(RECHECK_TOP * 4);
+
+    const cheaper = (l: Lookup) => (l.kind === 'back' ? homeward(l) : manchester(500)(l));
+    await ingest(env.DB, work.lookups.map((l) => ({ key: l.key, ok: true, source: 'scraper', options: cheaper(l) })), 0, STALE);
+    const s = await getSearch(env.DB, id);
+    expect(s).toMatchObject({ status: 'done', last_run_at: STALE });
+    expect((await results(id))[0]).toMatchObject({ kind: 'buddy', perPerson: 500, fetchedAt: STALE });
+  });
+
+  it('rechecks only the top few trips', async () => {
+    const id = await finished({ buddyPass: false, destinations: ['MAN', 'LHR', 'DUB', 'CDG', 'AMS', 'FRA', 'MAD'] });
+    expect((await results(id)).length).toBeGreaterThan(RECHECK_TOP);
+    expect((await recheck(env.DB, id, STALE)).queued).toBe(RECHECK_TOP * 2); // each fare and its flights home
+  });
+
+  it('leaves fares fetched recently alone, and says so without starting anything', async () => {
+    const id = await finished();
+    expect(await recheck(env.DB, id, T0 + FRESH_MS - 1)).toEqual({ queued: 0, notices: [] });
+    expect(await getSearch(env.DB, id)).toMatchObject({ status: 'done', last_recheck_at: T0 + FRESH_MS - 1 });
+  });
+
+  it('happens at most once an hour', async () => {
+    const id = await finished();
+    const first = STALE - 1000;
+    await recheck(env.DB, id, first); // still fresh, so nothing queued, but it counts
+    expect((await recheck(env.DB, id, STALE + 1000)).queued).toBe(0); // old now, but within the hour
+    expect((await recheck(env.DB, id, first + RECHECK_COOLDOWN_MS)).queued).toBeGreaterThan(0);
+  });
+
+  it('does nothing to a search that is running again', async () => {
+    const id = await finished({ watch: true });
+    await claimWork(env.DB, 500, T0 + WATCH_INTERVAL_MS + 1); // the watch re-runs, keeping its old results meanwhile
+    const s = await getSearch(env.DB, id);
+    expect(s).toMatchObject({ status: 'running' });
+    expect(s!.results).not.toBeNull();
+    expect((await recheck(env.DB, id, STALE)).queued).toBe(0);
+  });
+
+  it('waits while the scraper is already busy', async () => {
+    const id = await finished();
+    const filler = Array.from({ length: RECHECK_BUSY_LIMIT + 1 }, (_, i) =>
+      env.DB.prepare("INSERT INTO lookups (key, params, status, queued_at, attempts) VALUES (?, '{}', 'queued', ?, 0)").bind(`busy${i}`, T0),
+    );
+    await env.DB.batch(filler);
+    expect((await recheck(env.DB, id, STALE)).queued).toBe(0);
+    expect((await getSearch(env.DB, id))!.last_recheck_at).toBeNull();
+  });
+});
+
+describe('several scrapers at once', () => {
+  it('never hand the same lookup to two of them', async () => {
+    await createSearch(env.DB, OWNER, params({ leave: exact('2027-04-10', 3) }), T0);
+    const claims = await Promise.all([1, 2, 3].map(() => claimWork(env.DB, 4, T0)));
+    const keys = claims.flatMap((c) => c.lookups.map((l) => l.key));
+    expect(keys.length).toBeGreaterThan(4);
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+
+  it('hand each claim the oldest lookups first', async () => {
+    await createSearch(env.DB, OWNER, params({ buddyPass: false, leave: exact('2027-04-10') }), T0);
+    await createSearch(env.DB, OWNER, params({ buddyPass: false, leave: exact('2027-06-10'), ret: exact('2027-06-20') }), T0 + 1000);
+    expect((await claimWork(env.DB, 1, T0 + 2000)).lookups.map((l) => l.date)).toEqual(['2027-04-10']);
+    expect((await claimWork(env.DB, 1, T0 + 2000)).lookups.map((l) => l.date)).toEqual(['2027-06-10']);
+    expect((await claimWork(env.DB, 1, T0 + 2000)).lookups).toEqual([]);
+  });
+
+  it('start a watch that is due only once, so a price drop is told once', async () => {
+    await createSearch(env.DB, OWNER, params({ watch: true, buddyPass: false }), T0);
+    await scrape(T0, () => [nonstop(1000, 'SLC', 'MAN', '2027-04-10T09:00')]);
+    const later = T0 + WATCH_INTERVAL_MS + 1;
+    // Someone else's search has just fetched the same fares, cheaper, so the watch's re-run finishes at once.
+    await env.DB.prepare('UPDATE lookups SET fetched_at = ?').bind(T0 - FRESH_MS).run();
+    await createSearch(env.DB, 'mom@example.com', params({ buddyPass: false, name: 'Mom' }), later - 10);
+    await scrape(later - 10, () => [nonstop(900, 'SLC', 'MAN', '2027-04-10T09:00')]);
+
+    const claims = await Promise.all([1, 2, 3].map(() => claimWork(env.DB, 500, later)));
+    expect(claims.flatMap((c) => c.notices).map((n) => n.title)).toEqual(['Price drop: Test']);
   });
 });

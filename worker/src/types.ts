@@ -32,6 +32,10 @@ export interface SearchParams {
   maxNights: number | null;
   maxStops: number | null;
   maxHours: number | null;
+  /** Leave out trips over twice the route's fastest or with more than one overnight layover. Older searches lack it, and count as on. */
+  hideSlow?: boolean;
+  /** Minutes at the hub between the standby and the paid flight, both ways. Older searches lack it, and get HUB_BUFFER_MIN. */
+  hubBufferMin?: number;
   travelers: number;
   buddyPass: boolean;
   /** Per-person price that should always trigger an alert on a watch. */
@@ -41,13 +45,16 @@ export interface SearchParams {
 
 /** One Google Flights query. Its key is shared, so two searches never fetch the same thing twice. */
 export interface Lookup {
-  kind: TripType;
+  /** 'back' asks for the flights home after picking the outbound named in `via`. */
+  kind: TripType | 'back';
   from: string;
   to: string;
   date: string;
   ret: string | null;
   maxStops: number | null;
   airline: string | null;
+  /** For 'back': the outbound's flights, like "DL835 LA2483". */
+  via?: string;
 }
 
 export interface Segment {
@@ -75,8 +82,14 @@ export interface BuddyLeg {
   flights: number;
   /** True when the standby flight is the day before (or after, coming home). */
   offDay: boolean;
-  /** Latest same-day standby flight that still leaves the connection buffer. */
+  /** The earliest same-day standby flight that leaves the full connection buffer, so later ones are left to fall back on. */
   suggested: Segment | null;
+  /** Later Southwest flights that still connect if you're bumped from the suggested one; null when the times aren't known. */
+  backups: number | null;
+  /** How likely standby leaves you stuck: safe, tight or risky. */
+  risk: 'safe' | 'tight' | 'risky';
+  /** Cheapest Southwest ticket that day, per person: what it costs to buy a seat if standby fails. */
+  backupPrice: number | null;
 }
 
 export interface Itinerary {
@@ -91,8 +104,14 @@ export interface Itinerary {
   stops: number;
   durationMin: number;
   segments: Segment[];
+  /** The flights home, once fetched; null on one-way trips and until then. */
+  returnSegments: Segment[] | null;
   buddy: { hub: string; out: BuddyLeg; back: BuddyLeg | null } | null;
-  /** Total saved against the cheapest trip bought straight from one of your own airports. */
+  /** Total saved against the cheapest ticket to the same destination from one of your own airports; null when there is none. */
   savings: number | null;
+  /** The cheapest trip on the same flights search that "hide very slow trips" left out, when it costs less per person. */
+  hiddenCheaper: { perPerson: number; durationMin: number } | null;
+  /** When the oldest fare or Southwest schedule this trip rests on was fetched (ms); null for older saved results. */
+  fetchedAt: number | null;
   googleUrl: string;
 }

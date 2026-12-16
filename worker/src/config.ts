@@ -15,10 +15,20 @@ export const SCRAPER_WORKFLOW = 'scrape.yml';
 export const SITE = 'https://flights.cartergividen.com';
 
 /**
- * Standby flight to a hub must land this long before the paid flight leaves.
- * Generous on purpose: missing one standby flight should still leave a later one.
+ * Default time at the hub between the Southwest standby flight and the paid one,
+ * both ways: the standby must land this long before the paid flight leaves, and
+ * leave this long after the flight home lands. Each search can set its own.
  */
-export const BUDDY_BUFFER_MIN = 180;
+export const HUB_BUFFER_MIN = 60;
+
+/**
+ * A search from more than two airports first prices every destination from
+ * just two: your own and the first of these it uses, roughly the hubs with the
+ * most flights abroad. Only places with fares from those get every airport.
+ * In a real South America search, Los Angeles alone found fares to 39 of the
+ * 40 places any airport did, and 45 of 85 places had none from anywhere.
+ */
+export const SCOUT_HUBS = ['LAX', 'SFO', 'ORD', 'ATL', 'DEN', 'SEA', 'PHX', 'LAS'];
 
 /** In the second pass, only this many of the cheapest routes get every date checked. */
 export const REFINE_TOP_ROUTES = 5;
@@ -56,3 +66,22 @@ export const SERPAPI_MONTHLY_CAP = 200;
 export const DROP_ALERT_FRACTION = 0.05;
 
 export const MAX_RESULTS = 30;
+
+
+/** Opening a finished search rechecks this many of its best trips... */
+export const RECHECK_TOP = 5;
+
+/** ...at most once in this long... */
+export const RECHECK_COOLDOWN_MS = 60 * 60 * 1000;
+
+/** ...and not while the scraper already has this much waiting. */
+export const RECHECK_BUSY_LIMIT = 200;
+
+/** With "hide very slow trips" on, a trip may take at most this many times the route's fastest... */
+export const SLOW_FACTOR = 2;
+
+/** ...and have at most this many overnight layovers. */
+export const MAX_OVERNIGHTS = 1;
+
+/** A layover this long that crosses midnight is a night in an airport or a hotel. */
+export const OVERNIGHT_MIN = 4 * 60;

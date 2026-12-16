@@ -2,7 +2,7 @@ import { DEFAULT_HUBS } from './config';
 import type { Env } from './env';
 import { startScraper } from './github';
 import { parseSubscription, removeSubscription, saveSubscription, sendNotices } from './push';
-import { createSearch, deleteSearch, getSearch, isoDay, listSearches, progress, startRun } from './store';
+import { createSearch, deleteSearch, getSearch, isoDay, listSearches, progress, recheck, startRun } from './store';
 import type { SearchParams } from './types';
 import { estimate, parseSearch } from './validate';
 
@@ -60,11 +60,17 @@ export async function familyApi(req: Request, env: Env, ctx: ExecutionContext, m
     return json({ id }, 201);
   }
 
-  const m = path.match(/^\/api\/searches\/([0-9a-f-]{36})(\/rerun)?$/);
+  const m = path.match(/^\/api\/searches\/([0-9a-f-]{36})(\/rerun|\/recheck)?$/);
   if (m) {
     const s = await getSearch(env.DB, m[1]!);
     if (!s) return err(404, 'No such search');
-    if (m[2] && req.method === 'POST') {
+    if (m[2] === '/recheck' && req.method === 'POST') {
+      const { queued, notices } = await recheck(env.DB, s.id, now);
+      ctx.waitUntil(sendNotices(env, notices));
+      if (queued) ctx.waitUntil(startScraper(env));
+      return json({ queued });
+    }
+    if (m[2] === '/rerun' && req.method === 'POST') {
       if (s.status === 'running') return err(409, 'Already running');
       ctx.waitUntil(sendNotices(env, await startRun(env.DB, s.id, JSON.parse(s.params) as SearchParams, now)));
       ctx.waitUntil(startScraper(env));
@@ -77,6 +83,8 @@ export async function familyApi(req: Request, env: Env, ctx: ExecutionContext, m
         params: JSON.parse(s.params) as SearchParams,
         status: s.status,
         phase: s.phase,
+        // Running again only because someone opened it, not a whole new run.
+        rechecking: s.status === 'running' && s.last_recheck_at !== null && s.last_recheck_at >= (s.last_run_at ?? 0),
         progress: await progress(env.DB, s.id),
         results: s.results ? JSON.parse(s.results) : [],
         bestPerPerson: s.best_per_person,

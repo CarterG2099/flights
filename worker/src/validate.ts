@@ -1,4 +1,4 @@
-import { DEFAULT_HUBS, MAX_LOOKUPS_PER_SEARCH, REFINE_TOP_ROUTES } from './config';
+import { DEFAULT_HUBS, HUB_BUFFER_MIN, MAX_LOOKUPS_PER_SEARCH, REFINE_TOP_ROUTES } from './config';
 import { datePairs, datesFor, daysBetween, refinePairs, samplesPerRoute } from './dates';
 import { phase1, routes } from './plan';
 import { expand, normalizePick, pickName } from './places';
@@ -105,10 +105,12 @@ export function parseSearch(body: unknown, today: string): Parsed {
   const maxHours = intIn(b.maxHours, 1, 60);
   const travelers = intIn(b.travelers ?? 1, 1, 9);
   const targetPrice = intIn(b.targetPrice, 1, 100000);
+  const hubBufferMin = intIn(b.hubBufferMin, 0, 720) ?? HUB_BUFFER_MIN;
   if (Number.isNaN(maxStops)) return { ok: false, error: 'Max stops must be 0, 1, or 2' };
   if (Number.isNaN(maxHours)) return { ok: false, error: 'Max hours must be 1 to 60' };
   if (travelers === null || Number.isNaN(travelers)) return { ok: false, error: 'Travelers must be 1 to 9' };
   if (Number.isNaN(targetPrice)) return { ok: false, error: 'Target price must be a whole dollar amount' };
+  if (Number.isNaN(hubBufferMin)) return { ok: false, error: 'Time at the hub must be 0 to 720 minutes' };
 
   const buddyPass = b.buddyPass === true;
   if (originPicks.length === 0 && !buddyPass) return { ok: false, error: 'Add at least one airport to fly from' };
@@ -128,6 +130,8 @@ export function parseSearch(body: unknown, today: string): Parsed {
     maxNights,
     maxStops,
     maxHours,
+    hideSlow: b.hideSlow !== false,
+    hubBufferMin,
     travelers,
     buddyPass,
     targetPrice,

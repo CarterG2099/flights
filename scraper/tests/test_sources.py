@@ -85,13 +85,14 @@ class TestScraperPages:
         assert 'sideChannel: {"a":1,"b":2}' in message  # and how it ends
         assert len(message) < 800  # without the whole page
 
-    def test_google_answering_with_an_error_response_is_no_fares_not_a_block(self, page):
-        # What GitHub's servers get for some routes Google has no fares on, as logged on 2026-12-03.
+    def test_google_answering_with_an_error_response_is_its_own_failure_to_retry(self, page):
+        # What GitHub's servers got for 436 requests on 2026-12-03; 87 of those lookups had fares when asked again.
         page["html"] = ("<html><script class=\"ds:1\">AF_initDataCallback({key: 'ds:1',  data:[13,null,"
                         "[[\"type.googleapis.com/travel.frontend.flights.ErrorResponse\",[[null,[[1,2,3],null,null,"
                         "null,null,[[0]]],0,\"x\",\"y\"],0]]]],errorHasStatus: true,});</script></html>")
-        with pytest.raises(sources.NoFares, match="error 13"):
+        with pytest.raises(sources.GoogleError, match="error 13"):
             sources.fetch_scraper(cash_lookup())
+        assert not issubclass(sources.GoogleError, (sources.Blocked, sources.NoFares))
 
     def test_a_page_without_flight_data_shows_its_title_in_the_error(self, page):
         page["html"] = "<html><head><title>Before you continue to Google</title></head><body>consent</body></html>"
@@ -176,3 +177,69 @@ class TestSerpApiResults:
             raise OSError("connection reset")
         with pytest.raises(sources.Blocked, match="connection reset"):
             sources.fetch_serpapi(sw_lookup(), "K", opener=broken)
+
+
+class TestFlightsHome:
+    """A "back" lookup searches the round trip again, picks the outbound it names, and asks Google
+    what follows it. The library's network calls are stood in for; what Google sends is the test."""
+
+    OUT = [scraped(1159, [scraped_seg("DEN", "LAX", ([2027, 4, 10], [9, 40]), ([2027, 4, 10], [10, 40]), 60, "DL", "835"),
+                          scraped_seg("LAX", "MAN", ([2027, 4, 10], [22, 15]), ([2027, 4, 11], [16]), 600, "VS", "8")]),
+           scraped(1300, [scraped_seg("DEN", "MAN", ([2027, 4, 10], [16]), ([2027, 4, 11], [8]), 540, "UA", "22")])]
+    HOME = [scraped(1159, [scraped_seg("MAN", "DEN", ([2027, 4, 20], [11]), ([2027, 4, 20], [14, 5]), 545, "UA", "23")])]
+
+    @pytest.fixture
+    def google(self, monkeypatch):
+        import fast_flights.fetcher
+        import fast_flights.parser
+        import fast_flights.querying
+        box = {"outbound": self.OUT, "home": self.HOME, "picked": None, "query": None}
+        monkeypatch.setattr(fast_flights.fetcher, "fetch_flights_html", lambda q, **kw: box.update(query=q) or "<html>")
+        monkeypatch.setattr(fast_flights.parser, "parse", lambda html: box["outbound"])
+        monkeypatch.setattr(fast_flights.querying, "select_flight", lambda q, f: box.update(picked=f) or ("selected", f))
+
+        def get_return_flights(rq, **kw):
+            assert rq == ("selected", box["picked"])
+            if box["home"] is None:  # what the library does when Google won't serve the picked page
+                return fast_flights.fetcher._get_directional_leg_results(rq, 1)
+            if isinstance(box["home"], Exception):
+                raise box["home"]
+            return box["home"]
+
+        monkeypatch.setattr(fast_flights.fetcher, "get_return_flights", get_return_flights)
+        return box
+
+    def lookup(self, via="DL835 VS8"):
+        return cash_lookup(kind="back", via=via)
+
+    def test_picks_the_named_outbound_and_returns_the_flights_home(self, google):
+        options = sources.fetch_scraper(self.lookup())
+        assert google["picked"] is self.OUT[0]
+        assert options == [{"price": 1159, "airlines": ["Delta"], "segments": [
+            {"from": "MAN", "to": "DEN", "dep": "2027-04-20T11:00", "arr": "2027-04-20T14:05", "durationMin": 545,
+             "airline": "UA", "flightNo": "23"}]}]
+
+    def test_searches_the_same_round_trip(self, google):
+        sources.fetch_scraper(self.lookup())
+        assert google["query"].url() == sources._query(cash_lookup()).url()
+        assert google["query"].url() != sources._query(cash_lookup(kind="ow")).url()
+
+    def test_matches_the_whole_outbound_not_just_its_first_flight(self, google):
+        with pytest.raises(sources.NoFares, match="DL835 VS9 is no longer listed"):
+            sources.fetch_scraper(self.lookup("DL835 VS9"))
+        assert google["picked"] is None
+
+    def test_refuses_the_one_way_search_the_library_falls_back_to(self, google):
+        google["home"] = None
+        with pytest.raises(sources.NoFares, match="would not show the flights home"):
+            sources.fetch_scraper(self.lookup())
+
+    def test_no_flights_home_listed_is_no_fares(self, google):
+        google["home"] = []
+        with pytest.raises(sources.NoFares):
+            sources.fetch_scraper(self.lookup())
+
+    def test_a_refusal_on_the_way_home_is_a_block(self, google):
+        google["home"] = RuntimeError("429 Too Many Requests")
+        with pytest.raises(sources.Blocked, match="429"):
+            sources.fetch_scraper(self.lookup())

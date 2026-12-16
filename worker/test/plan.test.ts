@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { MAX_PAIRS_PER_ROUTE } from '../src/config';
-import { activeHubs, cashLookup, lookupKey, phase1, phase2, routes, southwestLookup } from '../src/plan';
+import { activeHubs, afterScouting, cashLookup, isFare, lookupKey, phase0, phase1, phase2, returnLookup, routes, scouts, southwestLookup } from '../src/plan';
 import type { FareOption, Lookup, SearchParams } from '../src/types';
-import { exact, nonstop, params } from './fixtures';
+import { exact, nonstop, params, seg } from './fixtures';
 
 const TODAY = '2027-01-01';
 const APR10 = { depart: '2027-04-10', ret: '2027-04-20' };
@@ -56,6 +56,65 @@ describe('phase1', () => {
   });
 });
 
+describe('the flights-home lookup', () => {
+  const p = params();
+  const l = cashLookup(p, 'SLC', 'LIM', APR10);
+  const outbound = [seg('SLC', 'LAX', '2027-04-10T09:40', '2027-04-10T10:40', 120, 'DL', '835'), seg('LAX', 'LIM', '2027-04-10T22:15', '2027-04-11T08:00', 480, 'LA', '2483')];
+
+  it('names the outbound it follows, and gets its own key for each outbound', () => {
+    const back = returnLookup(l, outbound);
+    expect(back).toMatchObject({ kind: 'back', from: 'SLC', to: 'LIM', date: '2027-04-10', ret: '2027-04-20', via: 'DL835 LA2483' });
+    expect(lookupKey(back)).not.toBe(lookupKey(returnLookup(l, outbound.slice(0, 1))));
+    expect(lookupKey(back)).not.toBe(lookupKey(l));
+  });
+
+  it('is not a fare lookup, and neither is a Southwest schedule', () => {
+    expect(isFare(l)).toBe(true);
+    expect(isFare(returnLookup(l, outbound))).toBe(false);
+    expect(isFare(southwestLookup('SLC', 'DEN', '2027-04-10'))).toBe(false);
+  });
+
+  it('leaves other lookups\' keys as they were, so saved fares still match', () => {
+    expect(lookupKey(l)).toBe('rt|SLC|LIM|2027-04-10|2027-04-20|any|');
+  });
+});
+
+describe('scouting', () => {
+  const eight = ['DEN', 'LAX', 'LAS', 'PHX', 'SFO', 'SEA', 'ORD', 'ATL'];
+  const big = params({ hubs: eight, destinations: ['LIM', 'BAQ', 'UIO'] });
+
+  it('only happens when a search starts from more than two airports', () => {
+    expect(scouts(params({ hubs: ['DEN'] }))).toBeNull(); // SLC and DEN
+    expect(scouts(params({ buddyPass: false, origins: ['SLC', 'BOI'] }))).toBeNull();
+    expect(scouts(params({ hubs: ['DEN', 'PHX'] }))).not.toBeNull();
+  });
+
+  it('uses your own airport and the hub with the most flights abroad', () => {
+    expect(scouts(big)).toEqual(['SLC', 'LAX']);
+    expect(scouts(params({ hubs: ['PHX', 'DEN', 'LAS'] }))).toEqual(['SLC', 'DEN']);
+  });
+
+  it('uses two hubs for a buddy-pass search with no airport of its own', () => {
+    expect(scouts(params({ origins: [], hubs: eight }))).toEqual(['LAX', 'DEN']);
+  });
+
+  it('prices every destination from the scouts on the first pass\'s dates', () => {
+    const ls = phase0(big, TODAY);
+    expect(new Set(ls.map((l) => l.from))).toEqual(new Set(['SLC', 'LAX']));
+    expect(ls.map(lookupKey)).toEqual(phase1(big, TODAY).filter((l) => ['SLC', 'LAX'].includes(l.from)).map(lookupKey));
+  });
+
+  it('then checks every other airport only for places the scouts found fares to', () => {
+    const done = phase0(big, TODAY);
+    const results = new Map<string, FareOption[]>();
+    for (const l of done) results.set(lookupKey(l), l.to === 'LIM' && l.from === 'LAX' ? [nonstop(500, l.from, l.to, `${l.date}T12:00`)] : []);
+    const next = afterScouting(big, done, results, TODAY);
+    expect(new Set(next.map((l) => l.to))).toEqual(new Set(['LIM']));
+    // SLC>LIM was already asked while scouting.
+    expect(next.map((l) => l.from).sort()).toEqual(['ATL', 'DEN', 'LAS', 'ORD', 'PHX', 'SEA', 'SFO']);
+  });
+});
+
 describe('phase2', () => {
   /** Runs phase1 and prices each route; `byDate` overrides a single route on a single leave date. */
   function firstPass(p: SearchParams, prices: Record<string, number>, byDate: Record<string, number> = {}) {
@@ -86,6 +145,22 @@ describe('phase2', () => {
     const ls = run(p, prices, { 'SLC>A07@2027-04-12': 50 });
     expect(new Set(ls.map((l) => l.to)).has('A07')).toBe(true);
     expect(new Set(ls.map((l) => l.to)).has('A05')).toBe(false);
+  });
+
+  it('ranks routes by the trips the results will show, not by a hidden slow one', () => {
+    const p = params({ ...flexible, buddyPass: false, destinations: seven });
+    const done = phase1(p, TODAY);
+    const results = new Map<string, FareOption[]>();
+    const prices: Record<string, number> = { A01: 100, A02: 200, A03: 300, A04: 400, A05: 500, A06: 600, A07: 700 };
+    for (const l of done) {
+      const options = [nonstop(prices[l.to]!, l.from, l.to, `${l.date}T12:00`, 600)];
+      // A07's cheapest is a 30-hour slog; its real best is 700.
+      if (l.to === 'A07') options.push(nonstop(50, l.from, l.to, `${l.date}T12:00`, 30 * 60));
+      results.set(lookupKey(l), options);
+    }
+    const chosen = (q: typeof p) => new Set(phase2(q, done, results, TODAY).map((l) => l.to));
+    expect(chosen(p).has('A07')).toBe(false);
+    expect(chosen({ ...p, hideSlow: false }).has('A07')).toBe(true);
   });
 
   it('keeps the home route in the refine set even when hubs are all cheaper', () => {

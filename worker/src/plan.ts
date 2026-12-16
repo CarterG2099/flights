@@ -1,10 +1,21 @@
-import { REFINE_TOP_ROUTES, SOUTHWEST } from './config';
+import { REFINE_TOP_ROUTES, SCOUT_HUBS, SOUTHWEST } from './config';
 import { addDays, datePairs, type DatePair, refinePairs, samplesPerRoute, spread } from './dates';
-import { passes } from './fares';
-import type { FareOption, Lookup, SearchParams } from './types';
+import { fastestByRoute, passes, sensible } from './fares';
+import type { FareOption, Lookup, SearchParams, Segment } from './types';
 
 export function lookupKey(l: Lookup): string {
-  return [l.kind, l.from, l.to, l.date, l.ret ?? '', l.maxStops ?? 'any', l.airline ?? ''].join('|');
+  const key = [l.kind, l.from, l.to, l.date, l.ret ?? '', l.maxStops ?? 'any', l.airline ?? ''].join('|');
+  return l.via ? `${key}|${l.via}` : key;
+}
+
+/** A lookup for paid fares: not a Southwest schedule, and not the flights home for a picked outbound. */
+export function isFare(l: Lookup): boolean {
+  return l.airline === null && l.kind !== 'back';
+}
+
+/** The flights home for a round trip whose outbound is `outbound`. */
+export function returnLookup(l: Lookup, outbound: Segment[]): Lookup {
+  return { kind: 'back', from: l.from, to: l.to, date: l.date, ret: l.ret, maxStops: l.maxStops, airline: null, via: outbound.map((s) => `${s.airline}${s.flightNo}`).join(' ') };
 }
 
 /** Hubs only count when buddy passes are on, and home is never its own hub. */
@@ -46,6 +57,34 @@ export function phase1(p: SearchParams, today: string): Lookup[] {
 }
 
 /**
+ * The airports that scout a search, or null when it starts from so few that
+ * scouting would save nothing.
+ */
+export function scouts(p: SearchParams): string[] | null {
+  const origins = cashOrigins(p);
+  if (origins.length <= 2) return null;
+  const own = p.origins.find((o) => origins.includes(o));
+  const hub = SCOUT_HUBS.find((h) => origins.includes(h) && h !== own) ?? origins.find((o) => o !== own);
+  const picked = [own, hub].filter((o) => o !== undefined);
+  // A buddy-pass-only search has no airport of its own; two hubs scout instead.
+  if (picked.length < 2) picked.push(origins.find((o) => !picked.includes(o))!);
+  return picked;
+}
+
+/** Scouting: the first pass's lookups from the scouts only. */
+export function phase0(p: SearchParams, today: string): Lookup[] {
+  const from = new Set(scouts(p) ?? []);
+  return phase1(p, today).filter((l) => from.has(l.from));
+}
+
+/** After scouting: the rest of the first pass, for the places the scouts found fares to. */
+export function afterScouting(p: SearchParams, done: Lookup[], results: Map<string, FareOption[]>, today: string): Lookup[] {
+  const sold = new Set(done.filter((l) => (results.get(lookupKey(l)) ?? []).length > 0).map((l) => l.to));
+  const already = new Set(done.map(lookupKey));
+  return phase1(p, today).filter((l) => sold.has(l.to) && !already.has(lookupKey(l)));
+}
+
+/**
  * Second pass: every date pair (up to the per-route cap) on the cheapest
  * routes from the first pass, plus the Southwest schedules any buddy-pass
  * route among them needs.
@@ -59,9 +98,11 @@ export function phase1(p: SearchParams, today: string): Lookup[] {
  */
 export function phase2(p: SearchParams, done: Lookup[], results: Map<string, FareOption[]>, today: string): Lookup[] {
   const best = new Map<string, { from: string; to: string; price: number }>();
-  for (const l of done) {
-    if (l.airline !== null) continue;
-    const price = cheapest(results.get(lookupKey(l)) ?? [], p);
+  const paid = done.filter(isFare);
+  // The same trips the results will show, so a route isn't refined for a fare that gets hidden.
+  const fastest = fastestByRoute(paid.map((l) => ({ ...l, options: results.get(lookupKey(l)) ?? [] })), p);
+  for (const l of paid) {
+    const price = cheapest(results.get(lookupKey(l)) ?? [], p, fastest.get(`${l.from}>${l.to}`));
     if (price === null) continue;
     const k = `${l.from}>${l.to}`;
     const seen = best.get(k);
@@ -89,9 +130,9 @@ export function phase2(p: SearchParams, done: Lookup[], results: Map<string, Far
   return dedupe(out).filter((l) => l.date >= today && !already.has(lookupKey(l)));
 }
 
-function cheapest(options: FareOption[], p: SearchParams): number | null {
+function cheapest(options: FareOption[], p: SearchParams, fastest: number | undefined): number | null {
   let min: number | null = null;
-  for (const o of options) if (passes(o, p) && (min === null || o.price < min)) min = o.price;
+  for (const o of options) if (passes(o, p) && sensible(o, fastest, p) && (min === null || o.price < min)) min = o.price;
   return min;
 }
 

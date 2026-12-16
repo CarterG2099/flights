@@ -15,6 +15,26 @@ function error(body: object): string {
 }
 
 describe('parseSearch', () => {
+  it('hides very slow trips unless told not to', () => {
+    const on = parseSearch(ok, TODAY);
+    const off = parseSearch({ ...ok, hideSlow: false }, TODAY);
+    expect(on.ok && on.params.hideSlow).toBe(true);
+    expect(off.ok && off.params.hideSlow).toBe(false);
+  });
+
+  it('gives an hour at the hub unless told otherwise, and refuses more than 12 hours', () => {
+    const at = (hubBufferMin: unknown) => {
+      const r = parseSearch({ ...ok, hubBufferMin }, TODAY);
+      return r.ok ? r.params.hubBufferMin : r.error;
+    };
+    expect(at(undefined)).toBe(60);
+    expect(at(null)).toBe(60);
+    expect(at(0)).toBe(0);
+    expect(at(180)).toBe(180);
+    expect(at(721)).toBe('Time at the hub must be 0 to 720 minutes');
+    expect(at(-1)).toBe('Time at the hub must be 0 to 720 minutes');
+  });
+
   it('fills defaults and uppercases airports', () => {
     const r = parseSearch(ok, TODAY);
     expect(r.ok && r.params).toMatchObject({
