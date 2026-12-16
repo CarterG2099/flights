@@ -1,6 +1,6 @@
 import { picker } from './picker.js';
 import { whereIs } from './places.js';
-import { addDays, DAYS, day, duration, esc, eta, money, needsHomeScreen, returnLine, searchBody, seenAgo, standbyLines, upcomingMonths, vapidKeyBytes, whenText } from './ui.js';
+import { addDays, DAYS, day, duration, esc, eta, filterTrips, money, needsHomeScreen, NO_FILTERS, returnLine, searchBody, seenAgo, standbyLines, upcomingMonths, vapidKeyBytes, whenText } from './ui.js';
 
 const app = document.getElementById('app');
 let me = null;
@@ -305,6 +305,29 @@ function tripCard(t, s, data) {
   </div>`;
 }
 
+// Filters chosen on each search's results, kept while the page refreshes during a run.
+const chosenFilters = new Map();
+
+function filterBar(s, data, f) {
+  const opt = (value, label, current) => `<option value="${esc(value)}" ${String(current) === String(value) ? 'selected' : ''}>${esc(label)}</option>`;
+  const places = [...new Set(s.results.map((t) => t.to))]
+    .map((code) => ({ code, label: `${code} · ${whereIs(data, code) || code}` }))
+    .sort((a, b) => a.label.localeCompare(b.label));
+  const buddy = s.results.some((t) => t.kind === 'buddy');
+  return `<form class="card filters" id="filters">
+    <div class="grid">
+      <div class="field"><label>Destination</label><select name="to">${opt('', 'All', f.to)}${places.map((p) => opt(p.code, p.label, f.to)).join('')}</select></div>
+      ${buddy ? `<div class="field"><label>Type</label><select name="kind">${opt('', 'All', f.kind)}${opt('buddy', 'Buddy pass', f.kind)}${opt('cash', 'Buy direct', f.kind)}</select></div>` : ''}
+      <div class="field"><label>Stops <span class="hint">each way</span></label><select name="maxStops">${opt('', 'Any', f.maxStops)}${opt('0', 'Nonstop only', f.maxStops)}${opt('1', '1 stop max', f.maxStops)}</select></div>
+      <div class="field"><label>Max hours <span class="hint">each way</span></label><input type="number" name="maxHours" min="1" max="60" placeholder="Any" value="${esc(f.maxHours)}"></div>
+      <div class="field"><label>Max price <span class="hint">per person</span></label><input type="number" name="maxPrice" min="1" placeholder="$" value="${esc(f.maxPrice)}"></div>
+      ${buddy ? `<div class="field"><label>Standby</label><select name="standby">${opt('', 'Any', f.standby)}${opt('noRisky', 'Hide risky', f.standby)}${opt('safe', 'Safe only', f.standby)}</select></div>` : ''}
+      <div class="field"><label>Sort by</label><select name="sort">${opt('price', 'Cheapest', f.sort)}${opt('fastest', 'Fastest', f.sort)}${opt('savings', 'Biggest savings', f.sort)}${opt('date', 'Earliest date', f.sort)}</select></div>
+    </div>
+    <div class="row small"><span class="muted" id="shown"></span><button type="button" class="secondary" id="clear-filters">Clear filters</button></div>
+  </form>`;
+}
+
 async function renderSearch(id, opened = true) {
   let [s, data] = await Promise.all([api(`/api/searches/${id}`), placesData()]);
   // Opening a finished search rechecks its best few prices if they're old; the server decides.
@@ -328,7 +351,31 @@ async function renderSearch(id, opened = true) {
         <progress max="100" value="${pct}"></progress>
         <p class="muted small">This keeps going if you close the page. With notifications on, you'll get one when it's done.</p></div>` : ''}
     ${!running && !s.results.length ? '<p>No flights matched. Try looser limits, more dates, or more airports.</p>' : ''}
-    ${s.results.map((t) => tripCard(t, s, data)).join('')}`;
+    ${s.results.length ? filterBar(s, data, chosenFilters.get(id) ?? NO_FILTERS) : ''}
+    <div id="trips"></div>`;
+
+  const showTrips = () => {
+    const f = chosenFilters.get(id) ?? NO_FILTERS;
+    const shown = filterTrips(s.results, f);
+    document.getElementById('trips').innerHTML = shown.length || !s.results.length
+      ? shown.map((t) => tripCard(t, s, data)).join('')
+      : '<p>No trips match these filters.</p>';
+    const count = document.getElementById('shown');
+    if (count) count.textContent = `Showing ${shown.length} of ${s.results.length} trips`;
+  };
+  const filters = document.getElementById('filters');
+  if (filters) {
+    filters.oninput = () => {
+      chosenFilters.set(id, { ...NO_FILTERS, ...Object.fromEntries(new FormData(filters)) });
+      showTrips();
+    };
+    filters.onsubmit = (e) => e.preventDefault();
+    document.getElementById('clear-filters').onclick = () => {
+      chosenFilters.delete(id);
+      renderSearch(id, false).catch(showError);
+    };
+  }
+  showTrips();
 
   const del = document.getElementById('delete');
   if (del) del.onclick = async () => {

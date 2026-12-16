@@ -232,3 +232,58 @@ export function vapidKeyBytes(base64url) {
   const raw = atob((base64url + pad).replace(/-/g, '+').replace(/_/g, '/'));
   return Uint8Array.from(raw, (c) => c.charCodeAt(0));
 }
+
+// ---------- result filters ----------
+
+/** Minutes from a leg's first takeoff to its last landing: flying plus layovers, whatever the time zones. */
+export function legMinutes(segs) {
+  let total = 0;
+  segs.forEach((s, i) => {
+    total += s.durationMin;
+    if (i > 0) total += minutesBetween(segs[i - 1].arr, s.dep);
+  });
+  return total;
+}
+
+const RISK_ORDER = { safe: 0, tight: 1, risky: 2 };
+
+/** The worse standby rating of a buddy trip's two legs; null for a ticket bought direct. */
+export function worstRisk(t) {
+  if (!t.buddy) return null;
+  const risks = [t.buddy.out.risk, t.buddy.back?.risk].filter(Boolean);
+  return risks.sort((a, b) => RISK_ORDER[b] - RISK_ORDER[a])[0] ?? null;
+}
+
+export const NO_FILTERS = { to: '', kind: '', maxStops: '', maxHours: '', maxPrice: '', standby: '', sort: 'price' };
+
+/**
+ * The trips that pass the filters, in the order asked for. Stops and hours
+ * apply each way, to the flights home too once they are known; the price is
+ * per person; the standby filter leaves tickets bought direct alone.
+ */
+export function filterTrips(trips, f) {
+  const maxStops = num(f.maxStops);
+  const maxMin = num(f.maxHours) === null ? null : num(f.maxHours) * 60;
+  const maxPrice = num(f.maxPrice);
+  const legs = (t) => [t.segments, t.returnSegments].filter((segs) => segs && segs.length);
+  const kept = trips.filter((t) => {
+    if (f.to && t.to !== f.to) return false;
+    if (f.kind && t.kind !== f.kind) return false;
+    if (maxStops !== null && legs(t).some((segs) => segs.length - 1 > maxStops)) return false;
+    if (maxMin !== null && legs(t).some((segs) => legMinutes(segs) > maxMin)) return false;
+    if (maxPrice !== null && t.perPerson > maxPrice) return false;
+    const risk = worstRisk(t);
+    if (f.standby === 'noRisky' && risk === 'risky') return false;
+    if (f.standby === 'safe' && risk !== null && risk !== 'safe') return false;
+    return true;
+  });
+  // The slower way, so a trip whose flights home aren't known yet doesn't look quicker for it.
+  const flying = (t) => Math.max(...legs(t).map(legMinutes));
+  const order = {
+    price: (a, b) => a.total - b.total,
+    fastest: (a, b) => flying(a) - flying(b) || a.total - b.total,
+    savings: (a, b) => (b.savings ?? -Infinity) - (a.savings ?? -Infinity) || a.total - b.total,
+    date: (a, b) => a.depart.localeCompare(b.depart) || a.total - b.total,
+  }[f.sort] ?? (() => 0);
+  return kept.sort(order);
+}

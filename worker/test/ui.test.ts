@@ -304,3 +304,79 @@ describe('standby home once the flight home is known', () => {
     expect(line).toEqual({ text: 'Standby DEN → SLC the next day (Wed, Apr 21): take WN 77 at 7:00am, after a night in DEN. No later flight that day.', warn: true });
   });
 });
+
+describe('result filters', () => {
+  const leg = (from: string, to: string, stops: number, date = '2027-04-10') =>
+    Array.from({ length: stops + 1 }, (_, i) => seg(i === 0 ? from : `X${i}`, i === stops ? to : `X${i + 1}`, `${date}T${String(8 + i * 3).padStart(2, '0')}:00`, `${date}T${String(10 + i * 3).padStart(2, '0')}:00`, 120));
+  const risk = (r: string) => ({ risk: r });
+  const trip = (over: Partial<Itinerary> & { id: string }) =>
+    ({ kind: 'cash', to: 'MAN', depart: '2027-04-10', perPerson: 500, total: 1000, savings: null, segments: leg('SLC', 'MAN', 0), returnSegments: null, buddy: null, ...over }) as unknown as Itinerary & { id: string };
+  const trips = [
+    trip({ id: 'cheap-lima', to: 'LIM', total: 800, perPerson: 400, depart: '2027-04-12', segments: leg('SLC', 'LIM', 1) }),
+    trip({ id: 'buddy-safe', kind: 'buddy', total: 900, perPerson: 450, savings: 300, buddy: { hub: 'DEN', out: risk('safe'), back: risk('safe') } as never }),
+    trip({ id: 'buddy-tight', kind: 'buddy', total: 950, perPerson: 475, savings: 500, depart: '2027-04-09', buddy: { hub: 'LAX', out: risk('safe'), back: risk('tight') } as never }),
+    trip({ id: 'buddy-risky', kind: 'buddy', total: 990, perPerson: 495, savings: 100, buddy: { hub: 'SFO', out: risk('risky'), back: null } as never }),
+    trip({ id: 'slow-home', total: 1100, perPerson: 550, returnSegments: leg('MAN', 'SLC', 2, '2027-04-20') }),
+  ];
+  const ids = (f: object) => ui.filterTrips(trips, { ...ui.NO_FILTERS, ...f }).map((t: { id: string }) => t.id);
+
+  it('shows everything, cheapest first, with no filters', () => {
+    expect(ids({})).toEqual(['cheap-lima', 'buddy-safe', 'buddy-tight', 'buddy-risky', 'slow-home']);
+  });
+
+  it('narrows to one destination and one kind of trip', () => {
+    expect(ids({ to: 'LIM' })).toEqual(['cheap-lima']);
+    expect(ids({ kind: 'cash' })).toEqual(['cheap-lima', 'slow-home']);
+    expect(ids({ kind: 'buddy', to: 'MAN' })).toEqual(['buddy-safe', 'buddy-tight', 'buddy-risky']);
+  });
+
+  it('applies stops and hours each way, the trip home included once it is known', () => {
+    expect(ids({ maxStops: '0' })).toEqual(['buddy-safe', 'buddy-tight', 'buddy-risky']);
+    expect(ids({ maxStops: '1' })).toEqual(['cheap-lima', 'buddy-safe', 'buddy-tight', 'buddy-risky']);
+    // A one-stop leg here is 2h + a 1h layover + 2h = 5h; the two-stop way home is 8h.
+    expect(ids({ maxHours: '5' })).toEqual(['cheap-lima', 'buddy-safe', 'buddy-tight', 'buddy-risky']);
+    expect(ids({ maxHours: '4' })).toEqual(['buddy-safe', 'buddy-tight', 'buddy-risky']);
+    expect(ids({ maxHours: '8' })).toContain('slow-home');
+  });
+
+  it('caps the price per person', () => {
+    expect(ids({ maxPrice: '450' })).toEqual(['cheap-lima', 'buddy-safe']);
+  });
+
+  it('hides risky or anything less than safe standby, leaving tickets bought direct alone', () => {
+    expect(ids({ standby: 'noRisky' })).toEqual(['cheap-lima', 'buddy-safe', 'buddy-tight', 'slow-home']);
+    expect(ids({ standby: 'safe' })).toEqual(['cheap-lima', 'buddy-safe', 'slow-home']);
+  });
+
+  it('sorts by flying time, savings, or date', () => {
+    expect(ids({ sort: 'fastest' })).toEqual(['buddy-safe', 'buddy-tight', 'buddy-risky', 'cheap-lima', 'slow-home']);
+    expect(ids({ sort: 'savings' })).toEqual(['buddy-tight', 'buddy-safe', 'buddy-risky', 'cheap-lima', 'slow-home']);
+    expect(ids({ sort: 'date' })).toEqual(['buddy-tight', 'buddy-safe', 'buddy-risky', 'slow-home', 'cheap-lima']);
+  });
+
+  it('breaks ties by price, whatever order the trips came in', () => {
+    const reversed = [...trips].reverse();
+    const order = (sort: string) => ui.filterTrips(reversed, { ...ui.NO_FILTERS, sort }).map((t: { id: string }) => t.id);
+    expect(order('date')).toEqual(['buddy-tight', 'buddy-safe', 'buddy-risky', 'slow-home', 'cheap-lima']);
+    expect(order('price')).toEqual(['cheap-lima', 'buddy-safe', 'buddy-tight', 'buddy-risky', 'slow-home']);
+    expect(order('fastest')).toEqual(['buddy-safe', 'buddy-tight', 'buddy-risky', 'cheap-lima', 'slow-home']);
+  });
+
+  it('rates speed by the slower way, so a trip home not yet known does not make a trip look quicker', () => {
+    const known = trip({ id: 'known', total: 2000, segments: leg('SLC', 'MAN', 1), returnSegments: leg('MAN', 'SLC', 1, '2027-04-20') });
+    const unknown = trip({ id: 'unknown', total: 1000, segments: leg('SLC', 'MAN', 2) }); // 8h out; 5h each way beats it
+    const quick = trip({ id: 'quick', total: 3000, segments: leg('SLC', 'MAN', 0), returnSegments: leg('MAN', 'SLC', 0, '2027-04-20') });
+    expect(ui.filterTrips([unknown, known, quick], { ...ui.NO_FILTERS, sort: 'fastest' }).map((t: { id: string }) => t.id)).toEqual(['quick', 'known', 'unknown']);
+  });
+
+  it('leaves the trips it was given in their order', () => {
+    const before = trips.map((t) => t.id);
+    ui.filterTrips(trips, { ...ui.NO_FILTERS, sort: 'date' });
+    expect(trips.map((t) => t.id)).toEqual(before);
+  });
+
+  it('measures a leg from first takeoff to last landing, across time zones', () => {
+    // SLC 09:00 to JFK 15:00 local is 4h flying; 2h at JFK; JFK to LHR is 7h.
+    expect(ui.legMinutes([seg('SLC', 'JFK', '2027-04-10T09:00', '2027-04-10T15:00', 240), seg('JFK', 'LHR', '2027-04-10T17:00', '2027-04-11T05:00', 420)])).toBe(13 * 60);
+  });
+});

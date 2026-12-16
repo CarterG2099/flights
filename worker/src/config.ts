@@ -65,7 +65,11 @@ export const SERPAPI_MONTHLY_CAP = 200;
 /** A watch alerts when the best price beats the last alerted price by this much. */
 export const DROP_ALERT_FRACTION = 0.05;
 
-export const MAX_RESULTS = 30;
+/** Trips kept per search, for the results filters to narrow down. */
+export const MAX_RESULTS = 100;
+
+/** The cheapest this many trips get their flights home looked up; each costs two Google pages. */
+export const FLIGHTS_HOME_TOP = 30;
 
 
 /** Opening a finished search rechecks this many of its best trips... */

@@ -1,6 +1,7 @@
 import {
   CLAIM_TIMEOUT_MS,
   DROP_ALERT_FRACTION,
+  FLIGHTS_HOME_TOP,
   FRESH_MS,
   MAX_ATTEMPTS,
   RECHECK_BUSY_LIMIT,
@@ -123,7 +124,10 @@ export async function advance(db: D1Database, id: string, now: number): Promise<
     const trips = buildItineraries(p, lookups, results, fetchedAt);
     if (s.phase < 3) {
       // Last, the flights home for the trips worth showing; then the results are built again with them.
-      const homeward = trips.filter((t) => t.ret !== null && t.returnSegments === null).map((t) => returnLookup(fareLookup(p, t), t.segments));
+      const homeward = trips
+        .slice(0, FLIGHTS_HOME_TOP)
+        .filter((t) => t.ret !== null && t.returnSegments === null)
+        .map((t) => returnLookup(fareLookup(p, t), t.segments));
       const already = new Set(lookups.map(lookupKey));
       const next = homeward.filter((l) => !already.has(lookupKey(l)));
       if (next.length) {

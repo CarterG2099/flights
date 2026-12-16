@@ -1,6 +1,6 @@
 import { env } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { CLAIM_TIMEOUT_MS, FRESH_MS, RECHECK_BUSY_LIMIT, RECHECK_COOLDOWN_MS, RECHECK_TOP, SERPAPI_MONTHLY_CAP, WATCH_INTERVAL_MS } from '../src/config';
+import { CLAIM_TIMEOUT_MS, FLIGHTS_HOME_TOP, FRESH_MS, RECHECK_BUSY_LIMIT, RECHECK_COOLDOWN_MS, RECHECK_TOP, SERPAPI_MONTHLY_CAP, WATCH_INTERVAL_MS } from '../src/config';
 import { claimWork, createSearch, deleteSearch, getSearch, ingest, progress, recheck, type LookupResult } from '../src/store';
 import type { FareOption, Itinerary, Lookup } from '../src/types';
 import { exact, nonstop, params, southwest } from './fixtures';
@@ -119,6 +119,20 @@ describe('a search from start to finish', () => {
     const ow = await claimWork(env.DB, 500, T0);
     await ingest(env.DB, ow.lookups.map((l) => ({ key: l.key, ok: true, source: 'scraper', options: [nonstop(500, l.from, l.to, `${l.date}T09:00`)] })), 0, T0);
     expect((await getSearch(env.DB, oneWay.id))!.status).toBe('done');
+  });
+
+  it('fetches the flights home only for the 30 cheapest trips, and keeps up to 100', async () => {
+    const places = Array.from({ length: 40 }, (_, i) => `A${String(i).padStart(2, '0')}`);
+    const { id } = await createSearch(env.DB, OWNER, params({ buddyPass: false, destinations: places, destinationPicks: places }), T0);
+    const fares = await claimWork(env.DB, 500, T0);
+    expect(fares.lookups).toHaveLength(40);
+    await ingest(env.DB, fares.lookups.map((l) => ({ key: l.key, ok: true, source: 'scraper', options: [nonstop(100 + Number(l.to.slice(1)), l.from, l.to, `${l.date}T09:00`)] })), 0, T0);
+    const home = await claimWork(env.DB, 500, T0);
+    expect(home.lookups.map((l) => l.to).sort()).toEqual(places.slice(0, FLIGHTS_HOME_TOP));
+    await ingest(env.DB, home.lookups.map((l) => ({ key: l.key, ok: true, source: 'scraper', options: homeward(l) })), 0, T0);
+    const shown = await results(id);
+    expect(shown).toHaveLength(40);
+    expect(shown.filter((t) => t.returnSegments !== null)).toHaveLength(FLIGHTS_HOME_TOP);
   });
 
   it('finishes without the flights home when Google will not show them', async () => {
