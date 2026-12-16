@@ -28,11 +28,15 @@ export async function familyMember(req: Request, env: Env): Promise<string | nul
       audience: env.ACCESS_AUD,
     });
     const email = typeof payload.email === 'string' ? payload.email.toLowerCase() : null;
-    const allowed = env.ALLOWED_EMAILS.split(',').map((e) => e.trim().toLowerCase());
-    return email && allowed.includes(email) ? email : null;
+    return email && onFamilyList(env, email) ? email : null;
   } catch {
     return null;
   }
+}
+
+/** Checked on every request, so taking someone off the list also cuts off their AI connectors. */
+export function onFamilyList(env: Env, email: string): boolean {
+  return env.ALLOWED_EMAILS.split(',').map((e) => e.trim().toLowerCase()).includes(email.toLowerCase());
 }
 
 export function isScraper(req: Request, env: Env): boolean {

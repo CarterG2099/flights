@@ -11,6 +11,9 @@ export const SOUTHWEST = 'WN';
 export const SCRAPER_REPO = 'CarterG2099/flights';
 export const SCRAPER_WORKFLOW = 'scrape.yml';
 
+/** Where the site lives; AI connectors are given tokens for `${SITE}/mcp` and nowhere else. */
+export const SITE = 'https://flights.cartergividen.com';
+
 /**
  * Standby flight to a hub must land this long before the paid flight leaves.
  * Generous on purpose: missing one standby flight should still leave a later one.

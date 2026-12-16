@@ -1,5 +1,11 @@
+import type { OAuthHelpers } from '@cloudflare/workers-oauth-provider';
+
 export interface Env {
   DB: D1Database;
+  /** AI connector logins: clients, grants and tokens, stored hashed by the OAuth library. */
+  OAUTH_KV: KVNamespace;
+  /** Added by the OAuth library on every request it passes to the site. */
+  OAUTH_PROVIDER: OAuthHelpers;
   ASSETS: Fetcher;
   /** e.g. `gividens.cloudflareaccess.com` */
   ACCESS_TEAM_DOMAIN: string;

@@ -3,6 +3,9 @@
   "name": "flights",
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
+  // AI apps can name themselves by a URL the OAuth library fetches; this keeps
+  // those fetches off private addresses.
+  "compatibility_flags": ["global_fetch_strictly_public"],
   "preview_urls": false,
   // cgividen20@gmail.com, the same account as givisnap. Deploy with the npm
   // scripts, which use ../.wrangler-auth instead of the machine's global login.
@@ -13,8 +16,10 @@
     "directory": "public",
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*"]
+    // The AI connector: its login page, its tokens, and the connector itself.
+    "run_worker_first": ["/api/*", "/authorize", "/oauth/*", "/.well-known/*", "/mcp"]
   },
+  "kv_namespaces": [{ "binding": "OAUTH_KV", "id": "6f103620d9de4d618b65f8b3bb88e387" }],
   "d1_databases": [
     {
       "binding": "DB",
