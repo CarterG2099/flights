@@ -189,6 +189,10 @@ describe('scraper endpoints', () => {
 
   it('hand out work and take results back, finishing the search', async () => {
     const { id } = (await (await call('/api/searches', { method: 'POST', as: CARTER, body: JSON.stringify(search) })).json()) as { id: string };
+    // A backup scraper asking only for work queued 15 minutes ago gets none of this fresh search.
+    await env.DB.prepare('UPDATE lookups SET queued_at = ?').bind(Date.now() - 60_000).run(); // queued a minute ago
+    const early = (await (await call('/api/scraper/work?limit=10&waited=15', { token: 'test-scraper-token' })).json()) as { lookups: unknown[] };
+    expect(early.lookups).toEqual([]);
     const work = (await (await call('/api/scraper/work?limit=10', { token: 'test-scraper-token' })).json()) as {
       lookups: { key: string }[];
       serpapiRemaining: number;

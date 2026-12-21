@@ -193,15 +193,16 @@ async function loadResults(
   id: string,
 ): Promise<{ lookups: Lookup[]; results: Map<string, FareOption[]>; fetchedAt: Map<string, number> }> {
   const rows = await db
-    .prepare('SELECT l.key, l.params, l.result, l.fetched_at FROM search_lookups sl JOIN lookups l ON l.key = sl.key WHERE sl.search_id = ?')
+    .prepare('SELECT l.key, l.params, l.status, l.result, l.fetched_at FROM search_lookups sl JOIN lookups l ON l.key = sl.key WHERE sl.search_id = ?')
     .bind(id)
-    .all<{ key: string; params: string; result: string | null; fetched_at: number | null }>();
+    .all<{ key: string; params: string; status: string; result: string | null; fetched_at: number | null }>();
   const lookups: Lookup[] = [];
   const results = new Map<string, FareOption[]>();
   const fetchedAt = new Map<string, number>();
   for (const r of rows.results) {
     lookups.push(JSON.parse(r.params) as Lookup);
-    results.set(r.key, r.result ? (JSON.parse(r.result) as FareOption[]) : []);
+    // Only answers go in: a lookup that failed is unknown, not empty.
+    if (r.status === 'done') results.set(r.key, r.result ? (JSON.parse(r.result) as FareOption[]) : []);
     if (r.fetched_at !== null) fetchedAt.set(r.key, r.fetched_at);
   }
   return { lookups, results, fetchedAt };
@@ -273,15 +274,17 @@ export async function listSearches(db: D1Database): Promise<SearchRow[]> {
   return rows.results;
 }
 
-export async function progress(db: D1Database, id: string): Promise<{ done: number; total: number }> {
+/** How far a search has got, and how many of its lookups failed for good (Google blocked or errored every try). */
+export async function progress(db: D1Database, id: string): Promise<{ done: number; total: number; failed: number }> {
   const row = await db
     .prepare(
-      `SELECT COUNT(*) AS total, SUM(CASE WHEN l.status IN ('done', 'failed') THEN 1 ELSE 0 END) AS done
+      `SELECT COUNT(*) AS total, SUM(CASE WHEN l.status IN ('done', 'failed') THEN 1 ELSE 0 END) AS done,
+         SUM(CASE WHEN l.status = 'failed' THEN 1 ELSE 0 END) AS failed
        FROM search_lookups sl JOIN lookups l ON l.key = sl.key WHERE sl.search_id = ?`,
     )
     .bind(id)
-    .first<{ total: number; done: number | null }>();
-  return { done: row?.done ?? 0, total: row?.total ?? 0 };
+    .first<{ total: number; done: number | null; failed: number | null }>();
+  return { done: row?.done ?? 0, total: row?.total ?? 0, failed: row?.failed ?? 0 };
 }
 
 export async function deleteSearch(db: D1Database, id: string): Promise<void> {
@@ -311,6 +314,8 @@ export async function claimWork(
   db: D1Database,
   limit: number,
   now: number,
+  /** Only hand out lookups queued at least this long ago: the backup scraper leaves fresh work to the main one. */
+  waitedMs = 0,
 ): Promise<{ lookups: (Lookup & { key: string })[]; serpapiRemaining: number; notices: Notice[] }> {
   const notices: Notice[] = [];
   // Several scrapers claim at once, so each step below takes its rows in one statement:
@@ -335,12 +340,12 @@ export async function claimWork(
       `UPDATE lookups SET status = 'claimed', claimed_at = ?1
        WHERE key IN (
          SELECT key FROM lookups
-         WHERE status = 'queued' OR (status = 'claimed' AND claimed_at < ?2)
+         WHERE (status = 'queued' AND queued_at <= ?4) OR (status = 'claimed' AND claimed_at < ?2)
          ORDER BY queued_at LIMIT ?3
        )
        RETURNING key, params, queued_at`,
     )
-    .bind(now, now - CLAIM_TIMEOUT_MS, limit)
+    .bind(now, now - CLAIM_TIMEOUT_MS, limit, waitedMs > 0 ? now - waitedMs : Number.MAX_SAFE_INTEGER)
     .all<{ key: string; params: string; queued_at: number }>();
   rows.results.sort((a, b) => a.queued_at - b.queued_at);
 
@@ -357,11 +362,12 @@ export async function claimWork(
 
 /** Saves what the scraper found. A lookup that keeps failing is given up on so its searches can still finish. */
 export async function ingest(db: D1Database, results: LookupResult[], serpapiCalls: number, now: number): Promise<Notice[]> {
-  const found = results.filter((r) => r.ok);
+  // A page listing no flights is an answer too, just an empty one; the scraper only says so when it trusts it.
+  const found = results.filter((r) => r.ok || r.noFares === true);
   const stmts: D1PreparedStatement[] = found.map((r) =>
     db
       .prepare("UPDATE lookups SET status = 'done', result = ?, source = ?, fetched_at = ?, claimed_at = NULL WHERE key = ?")
-      .bind(JSON.stringify(r.options ?? []), r.source ?? null, now, r.key),
+      .bind(JSON.stringify(r.ok ? (r.options ?? []) : []), r.source ?? 'scraper', now, r.key),
   );
   if (serpapiCalls > 0) {
     stmts.push(
@@ -375,10 +381,9 @@ export async function ingest(db: D1Database, results: LookupResult[], serpapiCal
   for (let i = 0; i < stmts.length; i += CHUNK) await db.batch(stmts.slice(i, i + CHUNK));
 
   const failures: D1PreparedStatement[] = [];
-  for (const r of results.filter((x) => !x.ok)) {
-    // A page listing no flights is taken at its word: asking again never turned one up.
-    // Errors and blocks do clear up, so they get three tries.
-    const tries = r.noFares === true ? 1 : MAX_ATTEMPTS;
+  for (const r of results.filter((x) => !x.ok && x.noFares !== true)) {
+    // Errors and blocks often clear up, so they get a few tries before the lookup is given up as unknown.
+    const tries = MAX_ATTEMPTS;
     failures.push(
       db
         .prepare(

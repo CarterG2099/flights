@@ -321,3 +321,19 @@ export function filterTrips(trips, f) {
   }[f.sort] ?? (() => 0);
   return kept.sort(order);
 }
+
+/** Above this share of failed lookups, a search's results are flagged as incomplete. */
+export const BLOCKED_SHARE = 0.2;
+
+/**
+ * A warning when Google blocked enough of a search that what it shows can't
+ * be trusted, or '' when it didn't. `found` is how many trips were found.
+ */
+export function blockedNote(progress, found) {
+  const { failed = 0, total = 0 } = progress;
+  if (!total || failed / total < BLOCKED_SHARE) return '';
+  const share = `Google blocked ${failed} of ${total} lookups`;
+  return found
+    ? `${share}, so cheaper trips may be missing. Try Search again later.`
+    : `No flights found, but ${share}, so this probably isn't the real answer. Try Search again later.`;
+}

@@ -37,3 +37,5 @@ jobs:
           CF_ACCESS_CLIENT_ID: ${{ secrets.CF_ACCESS_CLIENT_ID }}
           CF_ACCESS_CLIENT_SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
           SERPAPI_KEY: ${{ secrets.SERPAPI_KEY }}
+          # Google often blocks GitHub's machines, so these only pick up work the Mac has left waiting.
+          SCRAPER_ROLE: backup

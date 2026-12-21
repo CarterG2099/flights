@@ -7,6 +7,9 @@ Started by the Worker while there is work. Environment:
     CF_ACCESS_CLIENT_ID     Access service token, so the request gets past Access
     CF_ACCESS_CLIENT_SECRET
     SERPAPI_KEY             optional; without it there is no backup
+    SCRAPER_ROLE            "backup" on GitHub, whose machines Google often blocks: it only takes
+                            work the main scraper (on a home computer) has left waiting, and never
+                            reports "no flights", since Google's empty pages there aren't trustworthy
 """
 
 import json
@@ -29,6 +32,8 @@ PAUSE = (0.5, 1.5)
 SERPAPI_MAX_PER_RUN = 10
 # Two blocks in a row means Google has noticed us; stop and let the next run try.
 STOP_AFTER_BLOCKS = 2
+# The backup scraper only takes lookups that have waited this long for the main one.
+BACKUP_WAIT_MIN = 15
 
 
 class Api:
@@ -49,18 +54,22 @@ class Api:
         with self.opener(req, timeout=60) as res:
             return json.load(res)
 
-    def work(self, limit):
-        return self._call("GET", f"/api/scraper/work?limit={limit}")
+    def work(self, limit, waited_min=0):
+        return self._call("GET", f"/api/scraper/work?limit={limit}&waited={waited_min}")
 
     def results(self, results, serpapi_calls):
         return self._call("POST", "/api/scraper/results", {"results": results, "serpapiCalls": serpapi_calls})
 
 
-def run(api, scrape, serpapi, *, clock=time.monotonic, sleep=time.sleep, log=print):
+def run(api, scrape, serpapi, *, backup=False, clock=time.monotonic, sleep=time.sleep, log=print):
     """Returns a summary dict. `scrape(lookup)` and `serpapi(lookup)` return options or raise
-    sources.Blocked; `serpapi` is None when there is no key."""
+    sources.Blocked; `serpapi` is None when there is no key. A `backup` run waits its turn and
+    never reports "no flights" (see SCRAPER_ROLE)."""
     started = clock()
     pending, serp_calls_unsent = [], 0
+    # Once Google blocks or errors in a run, its empty pages may be part of the same refusal: from
+    # then on, and for empties not yet sent, "no flights" goes back as a failure to try again.
+    troubled = False
     summary = {"claimed": 0, "scraper": 0, "serpapi": 0, "failed": 0, "stopped": None}
     serp_budget = None
     blocks_in_a_row = 0
@@ -68,6 +77,8 @@ def run(api, scrape, serpapi, *, clock=time.monotonic, sleep=time.sleep, log=pri
 
     def flush():
         nonlocal pending, serp_calls_unsent
+        if backup or troubled:
+            pending = [{"key": r["key"], "ok": False} if r.get("noFares") else r for r in pending]
         if pending or serp_calls_unsent:
             api.results(pending, serp_calls_unsent)
         pending, serp_calls_unsent = [], 0
@@ -83,7 +94,7 @@ def run(api, scrape, serpapi, *, clock=time.monotonic, sleep=time.sleep, log=pri
         summary["stopped"] = stop_reason()
         if summary["stopped"]:
             break
-        work = api.work(CLAIM)
+        work = api.work(CLAIM, BACKUP_WAIT_MIN if backup else 0)
         lookups = work["lookups"]
         if not lookups:
             break
@@ -109,11 +120,13 @@ def run(api, scrape, serpapi, *, clock=time.monotonic, sleep=time.sleep, log=pri
                 pending.append({"key": key, "ok": False, "noFares": True})
                 blocks_in_a_row = 0
             except sources.GoogleError as e:
+                troubled = True
                 log(f"{key}: {e}")
                 summary["failed"] += 1
                 pending.append({"key": key, "ok": False})
                 blocks_in_a_row = 0
             except sources.Blocked as scrape_err:
+                troubled = True
                 blocks_in_a_row += 1
                 result = {"key": key, "ok": False}
                 if lookup["kind"] == "back":
@@ -148,7 +161,7 @@ def main():
     api = Api(env["FLIGHTS_API"], env["SCRAPER_TOKEN"], env["CF_ACCESS_CLIENT_ID"], env["CF_ACCESS_CLIENT_SECRET"])
     key = env.get("SERPAPI_KEY")
     serpapi = (lambda l: sources.fetch_serpapi(l, key)) if key else None
-    summary = run(api, sources.fetch_scraper, serpapi)
+    summary = run(api, sources.fetch_scraper, serpapi, backup=env.get("SCRAPER_ROLE") == "backup")
     print(json.dumps(summary))
     return 0
 

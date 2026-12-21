@@ -1,6 +1,6 @@
 import { picker } from './picker.js';
 import { whereIs } from './places.js';
-import { addDays, DAYS, day, duration, esc, eta, filterTrips, formFields, money, needsHomeScreen, NO_FILTERS, returnLine, searchBody, seenAgo, standbyLines, upcomingMonths, vapidKeyBytes, whenText } from './ui.js';
+import { addDays, blockedNote, DAYS, day, duration, esc, eta, filterTrips, formFields, money, needsHomeScreen, NO_FILTERS, returnLine, searchBody, seenAgo, standbyLines, upcomingMonths, vapidKeyBytes, whenText } from './ui.js';
 
 const app = document.getElementById('app');
 let me = null;
@@ -379,7 +379,8 @@ async function renderSearch(id, opened = true) {
         <span class="muted small">${s.progress.done} of ${s.progress.total}</span></div>
         <progress max="100" value="${pct}"></progress>
         <p class="muted small">This keeps going if you close the page. With notifications on, you'll get one when it's done.</p></div>` : ''}
-    ${!running && !s.results.length ? '<p>No flights matched. Try looser limits, more dates, or more airports.</p>' : ''}
+    ${blockedNote(s.progress, s.results.length) ? `<p class="warn">${esc(blockedNote(s.progress, s.results.length))}</p>`
+      : !running && !s.results.length ? '<p>No flights matched. Try looser limits, more dates, or more airports.</p>' : ''}
     ${s.results.length ? filterBar(s, data, chosenFilters.get(id) ?? NO_FILTERS) : ''}
     <div id="trips"></div>`;
 

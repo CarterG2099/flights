@@ -410,3 +410,20 @@ describe('formFields', () => {
     expect(ui.formFields(saved({}))).toMatchObject({ leaveMode: 'exact', leaveDate: '2027-04-10', leaveFlex: '2', leaveDays: ['6'], retMode: 'months', retMonths: ['2027-04'], minNights: '', maxNights: '9', travelers: '3', home: ['SLC'] });
   });
 });
+
+describe('blockedNote', () => {
+  it('says nothing when few lookups failed', () => {
+    expect(ui.blockedNote({ done: 10, total: 10, failed: 1 }, 3)).toBe('');
+    expect(ui.blockedNote({ done: 0, total: 0, failed: 0 }, 0)).toBe('');
+  });
+
+  it('warns that results may be incomplete once a fifth of the lookups failed', () => {
+    expect(ui.blockedNote({ done: 10, total: 10, failed: 2 }, 3)).toBe('Google blocked 2 of 10 lookups, so cheaper trips may be missing. Try Search again later.');
+  });
+
+  it('says an empty result probably is not the real answer', () => {
+    expect(ui.blockedNote({ done: 4, total: 4, failed: 4 }, 0)).toBe(
+      "No flights found, but Google blocked 4 of 4 lookups, so this probably isn't the real answer. Try Search again later.",
+    );
+  });
+});

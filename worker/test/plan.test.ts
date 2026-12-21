@@ -113,6 +113,22 @@ describe('scouting', () => {
     // SLC>LIM was already asked while scouting.
     expect(next.map((l) => l.from).sort()).toEqual(['ATL', 'DEN', 'LAS', 'ORD', 'PHX', 'SEA', 'SFO']);
   });
+
+  it('keeps a place no scout could check, since a failed lookup is not "no flights"', () => {
+    const done = phase0(big, TODAY);
+    const dests = [...new Set(done.map((l) => l.to))];
+    expect(dests.length).toBeGreaterThan(1);
+    const [blocked, ...rest] = dests;
+    const results = new Map<string, FareOption[]>();
+    // Every scout of `blocked` failed, so it has no answer at all; the rest answered "no flights".
+    for (const l of done) if (l.to !== blocked) results.set(lookupKey(l), []);
+    expect(new Set(afterScouting(big, done, results, TODAY).map((l) => l.to))).toEqual(new Set([blocked]));
+    // One scout answering "no flights" and the other failing still leaves it unknown.
+    const one = done.find((l) => l.to === blocked)!;
+    results.set(lookupKey(one), []);
+    expect(new Set(afterScouting(big, done, results, TODAY).map((l) => l.to))).toEqual(new Set([blocked]));
+    expect(rest.length).toBeGreaterThan(0);
+  });
 });
 
 describe('phase2', () => {

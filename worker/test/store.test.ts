@@ -1,6 +1,6 @@
 import { env } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { CLAIM_TIMEOUT_MS, FLIGHTS_HOME_TOP, FRESH_MS, RECHECK_BUSY_LIMIT, RECHECK_COOLDOWN_MS, RECHECK_TOP, SERPAPI_MONTHLY_CAP, WATCH_INTERVAL_MS } from '../src/config';
+import { CLAIM_TIMEOUT_MS, FLIGHTS_HOME_TOP, FRESH_MS, MAX_ATTEMPTS, RECHECK_BUSY_LIMIT, RECHECK_COOLDOWN_MS, RECHECK_TOP, SERPAPI_MONTHLY_CAP, WATCH_INTERVAL_MS } from '../src/config';
 import { claimWork, createSearch, deleteSearch, getSearch, ingest, progress, recheck, type LookupResult } from '../src/store';
 import type { FareOption, Itinerary, Lookup } from '../src/types';
 import { exact, nonstop, params, southwest } from './fixtures';
@@ -71,6 +71,19 @@ describe('a search from start to finish', () => {
     expect(rest.lookups.map((l) => `${l.from}>${l.to}`).sort()).toEqual(['DEN>LIM', 'PHX>LIM']);
   });
 
+  it('still checks a place every scout was blocked from, instead of deciding it has no flights', async () => {
+    const p = params({ hubs: ['DEN', 'LAX', 'PHX'], destinations: ['LIM', 'BAQ'] });
+    const { id } = await createSearch(env.DB, OWNER, p, T0);
+    // Google blocks every try at Barranquilla (BAQ) while scouting; Lima answers.
+    while ((await getSearch(env.DB, id))!.phase === 0) {
+      const work = await claimWork(env.DB, 500, T0);
+      await ingest(env.DB, work.lookups.map((l) => (l.to === 'BAQ' ? { key: l.key, ok: false } : { key: l.key, ok: true, source: 'scraper', options: [nonstop(700, l.from, l.to, `${l.date}T16:00`)] })), 0, T0);
+    }
+    const rest = await claimWork(env.DB, 500, T0);
+    expect(rest.lookups.map((l) => `${l.from}>${l.to}`).sort()).toEqual(['DEN>BAQ', 'DEN>LIM', 'PHX>BAQ', 'PHX>LIM']);
+    expect((await progress(env.DB, id)).failed).toBe(2);
+  });
+
 
   it('samples dates, then the rest and Southwest schedules, then ranks the buddy trip first', async () => {
     const { id, notices: atStart } = await createSearch(env.DB, OWNER, params({ leave: exact('2027-04-10', 2) }), T0);
@@ -99,7 +112,7 @@ describe('a search from start to finish', () => {
     expect(s).toMatchObject({ status: 'done', best_per_person: 600, alerted_per_person: 600, last_run_at: T0 });
     const [best] = await results(id);
     expect(best).toMatchObject({ kind: 'buddy', from: 'DEN', total: 1200, savings: 1600, fetchedAt: T0 });
-    expect(await progress(env.DB, id)).toEqual({ done: expect.any(Number), total: expect.any(Number) });
+    expect(await progress(env.DB, id)).toEqual({ done: expect.any(Number), total: expect.any(Number), failed: 0 });
     const pr = await progress(env.DB, id);
     expect(pr.done).toBe(pr.total);
   });
@@ -187,15 +200,27 @@ describe('a search from start to finish', () => {
     const fares = (key: string, from: string, to: string): LookupResult => ({ key, ok: true, source: 'scraper', options: [nonstop(900, from, to, '2027-04-10T12:00')] });
     const empty = (key: string): LookupResult => ({ key, ok: false, noFares: true });
 
-    it('is recorded as no flights at once, even when both its airports have fares on other routes', async () => {
-      await createSearch(env.DB, OWNER, twoByTwo(), T0);
+    it('is recorded at once as an answer, no flights, not as a failure', async () => {
+      const { id } = await createSearch(env.DB, OWNER, twoByTwo(), T0);
       const k = await claimAll();
       await ingest(env.DB, [fares(k['SLC>MAN']!, 'SLC', 'MAN'), fares(k['BOI>LHR']!, 'BOI', 'LHR')], 0, T0);
       await ingest(env.DB, [empty(k['SLC>LHR']!)], 0, T0 + 1000);
-      expect(await row(k['SLC>LHR']!)).toMatchObject({ status: 'failed', attempts: 1, result: '[]', fetched_at: T0 + 1000 });
+      expect(await row(k['SLC>LHR']!)).toMatchObject({ status: 'done', attempts: 0, result: '[]', fetched_at: T0 + 1000 });
       // Later fares elsewhere don't send it back for another try.
       await ingest(env.DB, [fares(k['BOI>MAN']!, 'BOI', 'MAN')], 0, T0 + 2000);
-      expect((await row(k['SLC>LHR']!)).status).toBe('failed');
+      expect((await row(k['SLC>LHR']!)).status).toBe('done');
+      expect((await progress(env.DB, id)).failed).toBe(0);
+    });
+
+    it('counts a lookup Google blocked every time as failed, not as no flights', async () => {
+      const { id } = await createSearch(env.DB, OWNER, twoByTwo(), T0);
+      const k = await claimAll();
+      for (let i = 0; i < MAX_ATTEMPTS; i++) {
+        await ingest(env.DB, [{ key: k['SLC>LHR']!, ok: false }], 0, T0 + i);
+        if (i < MAX_ATTEMPTS - 1) await claimWork(env.DB, 500, T0 + i);
+      }
+      expect(await row(k['SLC>LHR']!)).toMatchObject({ status: 'failed', attempts: MAX_ATTEMPTS });
+      expect((await progress(env.DB, id)).failed).toBe(1);
     });
 
     it('keeps three tries for other failures, such as an error page from Google', async () => {
@@ -234,7 +259,7 @@ describe('a search from start to finish', () => {
     const { id } = await createSearch(env.DB, OWNER, params(), T0);
     await deleteSearch(env.DB, id);
     expect(await getSearch(env.DB, id)).toBeNull();
-    expect(await progress(env.DB, id)).toEqual({ done: 0, total: 0 });
+    expect(await progress(env.DB, id)).toEqual({ done: 0, total: 0, failed: 0 });
   });
 });
 
@@ -365,6 +390,13 @@ describe('rechecking when a search is opened', () => {
 });
 
 describe('several scrapers at once', () => {
+  it('let a backup scraper take only work that has waited, leaving fresh work to the main one', async () => {
+    await createSearch(env.DB, OWNER, params({ buddyPass: false }), T0);
+    const wait = 15 * 60_000;
+    expect((await claimWork(env.DB, 500, T0 + wait - 1, wait)).lookups).toEqual([]);
+    expect((await claimWork(env.DB, 500, T0 + wait, wait)).lookups).toHaveLength(1);
+  });
+
   it('never hand the same lookup to two of them', async () => {
     await createSearch(env.DB, OWNER, params({ leave: exact('2027-04-10', 3) }), T0);
     const claims = await Promise.all([1, 2, 3].map(() => claimWork(env.DB, 4, T0)));

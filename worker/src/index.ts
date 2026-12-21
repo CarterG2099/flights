@@ -22,7 +22,8 @@ const site = {
       if (!isScraper(req, env)) return err(401, 'Bad scraper token');
       if (path === '/api/scraper/work' && req.method === 'GET') {
         const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit') ?? 100) || 100));
-        const work = await claimWork(env.DB, limit, now);
+        const waitedMin = Math.max(0, Number(url.searchParams.get('waited') ?? 0) || 0);
+        const work = await claimWork(env.DB, limit, now, waitedMin * 60_000);
         ctx.waitUntil(sendNotices(env, work.notices));
         return json({ lookups: work.lookups, serpapiRemaining: work.serpapiRemaining });
       }

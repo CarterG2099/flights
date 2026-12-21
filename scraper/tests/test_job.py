@@ -17,10 +17,12 @@ class FakeApi:
         self.serpapi_remaining = serpapi_remaining
         self.posted = []
         self.claims = []
+        self.waited = []
         self.unanswered = 0
 
-    def work(self, limit):
+    def work(self, limit, waited_min=0):
         self.claims.append(limit)
+        self.waited.append(waited_min)
         claimed, self.queue = self.queue[:limit], self.queue[limit:]
         self.unanswered += len(claimed)
         return {"lookups": claimed, "serpapiRemaining": self.serpapi_remaining}
@@ -46,8 +48,20 @@ def blocked(lookup):
     raise sources.Blocked("429")
 
 
-def run(api, scrape=ok, serpapi=ok, clock=None):
-    return job.run(api, scrape, serpapi, clock=clock or (lambda: 0), sleep=lambda s: None, log=lambda m: None)
+def run(api, scrape=ok, serpapi=ok, clock=None, backup=False):
+    return job.run(api, scrape, serpapi, backup=backup, clock=clock or (lambda: 0), sleep=lambda s: None, log=lambda m: None)
+
+
+def scripted(*answers):
+    """A scraper that gives these answers in turn, raising the exceptions."""
+    it = iter(answers)
+
+    def scrape(lookup):
+        r = next(it)
+        if isinstance(r, Exception):
+            raise r
+        return r
+    return scrape
 
 
 def test_scrapes_every_lookup_and_reports_the_source():
@@ -122,21 +136,41 @@ def test_lookups_that_break_the_parser_fail_alone_instead_of_ending_the_run():
 def test_routes_with_no_flights_neither_stop_the_run_nor_spend_serpapi():
     # A continent search has plenty of airport pairs nobody flies between.
     api = FakeApi(5)
-    answers = iter([sources.NoFares("none"), sources.NoFares("none"), sources.NoFares("none"), OPTION, sources.Blocked("429")])
-
-    def scrape(lookup):
-        r = next(answers)
-        if isinstance(r, Exception):
-            raise r
-        return r
-
-    summary = run(api, scrape=scrape)
+    summary = run(api, scrape=scripted(sources.NoFares("none"), sources.NoFares("none"), sources.NoFares("none"), OPTION, OPTION))
     assert [r["ok"] for r in api.all_results()] == [False, False, False, True, True]
     # The Worker takes these at their word instead of asking again.
     assert [r.get("noFares") for r in api.all_results()] == [True, True, True, None, None]
-    assert [r.get("source") for r in api.all_results()][-1] == "serpapi"
-    assert summary == {"claimed": 5, "scraper": 1, "serpapi": 1, "failed": 3, "stopped": None}
-    assert api.serpapi_calls() == 1
+    assert summary == {"claimed": 5, "scraper": 2, "serpapi": 0, "failed": 3, "stopped": None}
+    assert api.serpapi_calls() == 0
+
+
+def test_does_not_trust_no_flights_from_a_run_google_is_blocking():
+    # What happened on 2026-12-21: empty pages for SLC to Atlanta alongside blocked ones.
+    for trouble in (sources.Blocked("Verifying..."), sources.GoogleError("error 13")):
+        api = FakeApi(4)
+        run(api, scrape=scripted(sources.NoFares("none"), sources.NoFares("none"), trouble, OPTION), serpapi=None)
+        assert [r.get("noFares") for r in api.all_results()] == [None, None, None, None]
+        assert [r["ok"] for r in api.all_results()] == [False, False, False, True]
+
+
+def test_trusts_no_flights_sent_before_the_trouble_started():
+    # The first claim's empties were already sent when the second claim ran into a block.
+    api = FakeApi(job.CLAIM + 1)
+    answers = [sources.NoFares("none")] * job.CLAIM + [sources.Blocked("429")]
+    run(api, scrape=scripted(*answers), serpapi=None)
+    flags = [r.get("noFares") for r in api.all_results()]
+    assert flags == [True] * job.CLAIM + [None]
+
+
+def test_a_backup_run_waits_its_turn_and_never_reports_no_flights():
+    api = FakeApi(3)
+    run(api, scrape=scripted(sources.NoFares("none"), OPTION, sources.NoFares("none")), serpapi=None, backup=True)
+    assert set(api.waited) == {job.BACKUP_WAIT_MIN}
+    assert [r.get("noFares") for r in api.all_results()] == [None, None, None]
+    assert [r["ok"] for r in api.all_results()] == [False, True, False]
+    main = FakeApi(1)
+    run(main)
+    assert main.waited == [0, 0]
 
 
 def test_a_route_with_no_flights_resets_the_block_streak():
@@ -259,3 +293,16 @@ def test_never_spends_serpapi_on_the_flights_home():
     summary = run(api, scrape=blocked, serpapi=lambda l: used.append(l) or OPTION)
     assert used == [] and api.serpapi_calls() == 0
     assert api.all_results() == [{"key": "k0", "ok": False}] and summary["failed"] == 1
+
+
+def test_api_asks_for_work_saying_how_long_it_has_waited():
+    urls = []
+
+    def opener(req, timeout):
+        urls.append(req.full_url)
+        return io.BytesIO(b'{"lookups": []}')
+
+    api = job.Api("https://flights.test", "tok", "cid", "csecret", opener=opener)
+    api.work(20)
+    api.work(20, 15)
+    assert urls == ["https://flights.test/api/scraper/work?limit=20&waited=0", "https://flights.test/api/scraper/work?limit=20&waited=15"]

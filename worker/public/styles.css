@@ -85,7 +85,7 @@ legend { font-weight: 700; padding: 0 6px; }
 .tag.watch { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
 .save { color: var(--accent); font-weight: 600; }
 .standby { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); font-size: .9rem; }
-.standby .warn { color: var(--warn); }
+.standby .warn, p.warn { color: var(--warn); }
 progress { width: 100%; height: 10px; }
 .banner { background: color-mix(in srgb, var(--accent) 12%, var(--card)); border: 1px solid var(--line); border-radius: var(--radius); padding: 12px 14px; margin-top: 12px; }
 

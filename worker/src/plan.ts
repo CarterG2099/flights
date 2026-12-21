@@ -79,7 +79,9 @@ export function phase0(p: SearchParams, today: string): Lookup[] {
 
 /** After scouting: the rest of the first pass, for the places the scouts found fares to. */
 export function afterScouting(p: SearchParams, done: Lookup[], results: Map<string, FareOption[]>, today: string): Lookup[] {
-  const sold = new Set(done.filter((l) => (results.get(lookupKey(l)) ?? []).length > 0).map((l) => l.to));
+  // A destination goes on if a scout found flights there, or if a scout couldn't tell (the lookup failed,
+  // so it has no answer): only a clean "no flights" from every scout rules a place out.
+  const sold = new Set(done.filter((l) => !results.has(lookupKey(l)) || results.get(lookupKey(l))!.length > 0).map((l) => l.to));
   const already = new Set(done.map(lookupKey));
   return phase1(p, today).filter((l) => sold.has(l.to) && !already.has(lookupKey(l)));
 }
