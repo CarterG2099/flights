@@ -137,6 +137,19 @@ describe('parseSearch', () => {
     expect(r.ok && r.params.destinationPicks).toEqual(['MAN', 'continent:EU']);
   });
 
+  it('tries standby everywhere unless told where, in the usual order, and refuses anything else', () => {
+    const at = (standby: unknown, buddyPass = true) => {
+      const r = parseSearch({ ...ok, buddyPass, standby }, TODAY);
+      return r.ok ? r.params.standby : r.error;
+    };
+    expect(at(undefined)).toEqual(['first', 'middle', 'last', 'whole']);
+    expect(at(['whole', 'first'])).toEqual(['first', 'whole']);
+    expect(at(['sideways'])).toBe('Standby can go first, middle, last, whole');
+    expect(at('first')).toBe('Standby can go first, middle, last, whole');
+    expect(at([])).toBe('Pick at least one place for the Southwest standby to go');
+    expect(at([], false)).toEqual([]);
+  });
+
   it('allows a whole continent with buddy pass on', () => {
     // Asia, the biggest: 416 airports times home + 8 default hubs, under the 4,000 limit.
     const r = parseSearch({ ...ok, destinations: ['continent:AS'], buddyPass: true }, TODAY);

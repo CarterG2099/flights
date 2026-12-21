@@ -7,6 +7,7 @@ import worker from '../src/index';
 import { FRESH_MS } from '../src/config';
 import { sendNotices } from '../src/push';
 import { claimWork, createSearch, ingest } from '../src/store';
+import type { Itinerary } from '../src/types';
 import { nonstop, params } from './fixtures';
 
 let sign: (email: string, aud?: string) => Promise<string>;
@@ -106,6 +107,20 @@ describe('searches', () => {
     expect((await call(`/api/searches/${id}`, { method: 'DELETE', as: MOM })).status).toBe(403);
     expect((await call(`/api/searches/${id}`, { method: 'DELETE', as: CARTER })).status).toBe(204);
     expect((await call(`/api/searches/${id}`, { as: CARTER })).status).toBe(404);
+  });
+
+  it('serves a buddy-pass trip saved before trips had parts as a standby first', async () => {
+    const { id } = await createSearch(env.DB, CARTER, params(), Date.now());
+    const wn = { from: 'SLC', to: 'DEN', dep: '2027-04-10T07:00', arr: '2027-04-10T08:30', durationMin: 90, airline: 'WN', flightNo: '1' };
+    const leg = { date: '2027-04-10', flights: 1, offDay: false, suggested: wn, backups: 0, risk: 'risky', backupPrice: null };
+    const old = {
+      kind: 'buddy', from: 'DEN', to: 'MAN', depart: '2027-04-10', ret: '2027-04-20', perPerson: 600, total: 1200, airlines: ['Delta'], stops: 0, durationMin: 540,
+      segments: [], returnSegments: null, buddy: { hub: 'DEN', out: leg, back: null }, savings: null, hiddenCheaper: null, fetchedAt: null, googleUrl: 'https://g/x',
+    };
+    await env.DB.prepare("UPDATE searches SET status = 'done', results = ? WHERE id = ?").bind(JSON.stringify([old]), id).run();
+    const { results } = (await (await call(`/api/searches/${id}`, { as: MOM })).json()) as { results: Itinerary[] };
+    expect(results[0]).toMatchObject({ placement: 'first', from: 'SLC', to: 'MAN' });
+    expect(results[0]!.parts).toMatchObject([{ kind: 'standby', from: 'SLC', to: 'DEN', out: { suggested: [wn] } }, { kind: 'paid', from: 'DEN' }]);
   });
 
   it('lets only the owner edit a search, which clears its results and searches again with the new settings', async () => {

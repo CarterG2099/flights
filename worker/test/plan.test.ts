@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { MAX_PAIRS_PER_ROUTE } from '../src/config';
-import { activeHubs, afterScouting, cashLookup, isFare, lookupKey, phase0, phase1, phase2, returnLookup, routes, scouts, southwestLookup } from '../src/plan';
+import { activeHubs, afterScouting, cashLookup, isFare, lookupKey, phase0, phase1, phase2, placements, returnLookup, routes, scouts, southwestLookup, southwestMightFly } from '../src/plan';
 import type { FareOption, Lookup, SearchParams } from '../src/types';
-import { exact, nonstop, params, seg } from './fixtures';
+import { exact, nonstop, params, seg, southwest } from './fixtures';
 
 const TODAY = '2027-01-01';
 const APR10 = { depart: '2027-04-10', ret: '2027-04-20' };
@@ -71,7 +71,7 @@ describe('the flights-home lookup', () => {
   it('is not a fare lookup, and neither is a Southwest schedule', () => {
     expect(isFare(l)).toBe(true);
     expect(isFare(returnLookup(l, outbound))).toBe(false);
-    expect(isFare(southwestLookup('SLC', 'DEN', '2027-04-10'))).toBe(false);
+    expect(isFare(southwestLookup(params(), 'SLC', 'DEN', '2027-04-10'))).toBe(false);
   });
 
   it('leaves other lookups\' keys as they were, so saved fares still match', () => {
@@ -194,9 +194,9 @@ describe('phase2', () => {
     expect(keys.has(at('2027-04-11'))).toBe(true);
     expect(keys.has(at('2027-04-10'))).toBe(false);
     // Standby out: each leave date and the day before. Standby home: the return date and the day after.
-    for (const d of ['2027-04-07', '2027-04-08', '2027-04-10', '2027-04-12']) expect(keys.has(lookupKey(southwestLookup('SLC', 'DEN', d)))).toBe(true);
-    expect(keys.has(lookupKey(southwestLookup('DEN', 'SLC', '2027-04-20')))).toBe(true);
-    expect(keys.has(lookupKey(southwestLookup('DEN', 'SLC', '2027-04-21')))).toBe(true);
+    for (const d of ['2027-04-07', '2027-04-08', '2027-04-10', '2027-04-12']) expect(keys.has(lookupKey(southwestLookup(p, 'SLC', 'DEN', d)))).toBe(true);
+    expect(keys.has(lookupKey(southwestLookup(p, 'DEN', 'SLC', '2027-04-20')))).toBe(true);
+    expect(keys.has(lookupKey(southwestLookup(p, 'DEN', 'SLC', '2027-04-21')))).toBe(true);
   });
 
   it('caps each route at 30 date pairs, spread across the whole window', () => {
@@ -243,3 +243,79 @@ describe('phase2', () => {
     expect(run(params({ ...flexible, maxHours: 5 }), { 'DEN>MAN': 500 })).toEqual([]);
   });
 });
+
+describe('where standby can go', () => {
+  const georgia = (standby: SearchParams['standby'], over: Partial<SearchParams> = {}) =>
+    params({ destinations: ['SAV', 'MAN'], hubs: ['ATL', 'DEN'], standby, leave: exact('2027-04-10', 2), ...over });
+  const show = (ls: Lookup[]) => ls.map((l) => `${l.airline ?? 'cash'} ${l.from}>${l.to}@${l.date}`);
+
+  it('tries every placement unless the search picked some, only with a buddy pass, and only the whole way when nonstop', () => {
+    expect([...placements(params({ standby: undefined }))]).toEqual(['first', 'middle', 'last', 'whole']);
+    expect([...placements(params({ standby: ['last'] }))]).toEqual(['last']);
+    expect([...placements(params({ standby: undefined, maxStops: 0 }))]).toEqual(['whole']);
+    expect([...placements(params({ standby: undefined, buddyPass: false }))]).toEqual([]);
+  });
+
+  it('asks Southwest for flights with as many stops as the search allows', () => {
+    expect(southwestLookup(params({ maxStops: 1 }), 'SLC', 'SAV', '2027-04-10')).toMatchObject({ airline: 'WN', maxStops: 1, kind: 'ow' });
+    expect(southwestLookup(params(), 'SLC', 'SAV', '2027-04-10').maxStops).toBeNull();
+  });
+
+  it('knows Southwest flies North America, the Caribbean and Hawaii, and not Europe', () => {
+    expect(['SAV', 'CUN', 'NAS', 'HNL', 'ZZZ'].map(southwestMightFly)).toEqual([true, true, true, true, true]);
+    expect(['MAN', 'NRT'].map(southwestMightFly)).toEqual([false, false]);
+  });
+
+  it('prices tickets to the hubs for a standby after them, and asks Southwest from home to each place it might fly', () => {
+    const ls = show(phase1(georgia(['last']), TODAY));
+    // The first pass samples the 8th, 10th and 12th.
+    expect(ls).toEqual(expect.arrayContaining(['cash SLC>ATL@2027-04-10', 'cash SLC>DEN@2027-04-10', 'WN SLC>SAV@2027-04-08', 'WN SLC>SAV@2027-04-10', 'WN SLC>SAV@2027-04-12']));
+    expect(ls.some((l) => l.startsWith('WN SLC>MAN'))).toBe(false);
+    // With standby last only, hubs are where tickets go, not where they leave from.
+    expect(ls.some((l) => l.startsWith('cash ATL>') || l.startsWith('cash DEN>'))).toBe(false);
+  });
+
+  it('asks nothing new when standby only goes first', () => {
+    const ls = show(phase1(georgia(['first']), TODAY));
+    expect(ls.some((l) => l.startsWith('WN'))).toBe(false);
+    expect(ls.some((l) => l === 'cash SLC>ATL@2027-04-10')).toBe(false);
+  });
+
+  /** The first pass, with Southwest flying from home to SAV and nowhere else, and tickets priced by route. */
+  function after(p: SearchParams, prices: Record<string, number>) {
+    const done = phase1(p, TODAY);
+    const results = new Map<string, FareOption[]>();
+    for (const l of done) {
+      if (l.airline === 'WN') results.set(lookupKey(l), l.to === 'SAV' ? [southwest(l.from, l.to, `${l.date}T07:00`, `${l.date}T12:00`)] : []);
+      else if (prices[`${l.from}>${l.to}`] !== undefined) results.set(lookupKey(l), [nonstop(prices[`${l.from}>${l.to}`]!, l.from, l.to, `${l.date}T09:00`)]);
+    }
+    return show(phase2(p, done, results, TODAY));
+  }
+
+  it('looks up the whole way there and back on every date pair, where Southwest flies', () => {
+    const ls = after(georgia(['whole'], { destinations: ['SAV', 'CUN'] }), { 'SLC>SAV': 400 });
+    // The first pass already asked about the 8th, 10th and 12th going out.
+    expect(ls.filter((l) => l.startsWith('WN')).sort()).toEqual(['WN SAV>SLC@2027-04-20', 'WN SLC>SAV@2027-04-09', 'WN SLC>SAV@2027-04-11']);
+    const wide = georgia(['whole'], { destinations: ['SAV', 'CUN'], ret: { mode: 'range', start: '2027-04-19', end: '2027-04-20', weekdays: [] } });
+    const more = after(wide, {});
+    expect(more).toEqual(expect.arrayContaining(['WN SAV>SLC@2027-04-19', 'WN SAV>SLC@2027-04-20']));
+    expect(more.some((l) => l.includes('CUN'))).toBe(false); // Southwest had nothing there from home
+  });
+
+  it('looks up a ticket to the hub and Southwest on from it, the day of and after, and home the day of and before', () => {
+    const ls = after(georgia(['last']), { 'SLC>ATL': 150, 'SLC>DEN': 120 });
+    expect(ls).toEqual(expect.arrayContaining([
+      'cash SLC>ATL@2027-04-09', 'WN ATL>SAV@2027-04-10', 'WN ATL>SAV@2027-04-11', 'WN SAV>ATL@2027-04-20', 'WN SAV>ATL@2027-04-19',
+      'cash SLC>DEN@2027-04-09', 'WN DEN>SAV@2027-04-10',
+      'WN ATL>SAV@2027-04-13', // the day after the last leave date, in case the ticket lands too late
+    ]));
+    expect(ls.some((l) => l.includes('>MAN'))).toBe(false); // Southwest doesn't fly to Manchester
+  });
+
+  it('looks up both tickets and the Southwest between them for a standby in the middle', () => {
+    const ls = after(georgia(['middle'], { destinations: ['MAN'] }), { 'SLC>DEN': 100, 'ATL>MAN': 500, 'DEN>MAN': 900 });
+    expect(ls).toEqual(expect.arrayContaining(['cash SLC>DEN@2027-04-09', 'cash ATL>MAN@2027-04-09', 'WN DEN>ATL@2027-04-09', 'WN ATL>DEN@2027-04-20']));
+    expect(ls.some((l) => l.startsWith('WN DEN>DEN') || l.startsWith('WN SLC>'))).toBe(false);
+  });
+});
+

@@ -68,6 +68,9 @@ export function upcomingMonths(today, n = 13) {
  * A saved search's settings as form values, the other way from searchBody:
  * what the form starts with when a search is edited or duplicated.
  */
+/** Where standby can go; a search saved before the choice existed tries them all, as the server does. */
+const ALL_PLACEMENTS = ['first', 'middle', 'last', 'whole'];
+
 export function formFields(p) {
   const side = (name, r) => {
     const fields = { [`${name}Mode`]: r?.mode ?? 'exact', [`${name}Days`]: (r?.weekdays ?? []).map(String), [`${name}Months`]: [] };
@@ -91,6 +94,7 @@ export function formFields(p) {
     hubBufferMin: text(p.hubBufferMin ?? 60),
     travelers: String(p.travelers),
     buddyPass: p.buddyPass,
+    standby: [...(p.standby ?? ALL_PLACEMENTS)],
     home: [p.home],
     hubs: [...p.hubs],
     watch: p.watch,
@@ -161,6 +165,7 @@ export function searchBody(f) {
     hubBufferMin: num(f.hubBufferMin),
     travelers: Number(f.travelers || 1),
     buddyPass: Boolean(f.buddyPass),
+    standby: list(f.standby),
     home: list(f.home)[0] || 'SLC',
     hubs: list(f.hubs),
     watch: Boolean(f.watch),
@@ -205,41 +210,53 @@ export function seenAgo(at, now) {
   return `price seen ${Math.round(hours / 24)} days ago`;
 }
 
-/** What to tell someone about the standby legs of a buddy-pass trip. */
-export function standbyLines(t, home) {
-  const b = t.buddy;
-  const lines = [];
-  const outFlights = `${b.out.flights} Southwest flight${b.out.flights === 1 ? '' : 's'}`;
-  if (b.out.offDay) {
-    lines.push({ text: `Standby ${home} → ${b.hub} the day before (${day(b.out.date)}): ${outFlights} that day.`, warn: false });
-  } else {
-    const s = b.out.suggested;
-    const later = b.out.backups === 0 ? 'No later flight connects if you are bumped.' : `${b.out.backups} later flight${b.out.backups === 1 ? '' : 's'} still connect${b.out.backups === 1 ? 's' : ''} if you are bumped.`;
-    lines.push({
-      text: `Standby ${home} → ${b.hub} ${day(b.out.date)}: take WN ${s.flightNo} at ${clock(s.dep)}, landing ${clock(s.arr)}, ` +
-        `${duration(minutesBetween(s.arr, t.segments[0].dep))} before your ${clock(t.segments[0].dep)} flight. ${later}`,
-      warn: false,
-    });
-  }
-  lines.push(riskLine('Going', b.out));
-  if (b.back?.suggested && t.returnSegments) {
-    const s = b.back.suggested;
-    const lands = t.returnSegments[t.returnSegments.length - 1].arr;
-    const later = b.back.backups === 0 ? 'No later flight that day.' : `${b.back.backups} later flight${b.back.backups === 1 ? '' : 's'} if you are bumped.`;
-    const when = b.back.offDay ? `the next day (${day(b.back.date)})` : day(b.back.date);
-    const gap = b.back.offDay ? `after a night in ${b.hub}` : `${duration(minutesBetween(lands, s.dep))} after you land at ${clock(lands)}`;
-    lines.push({ text: `Standby ${b.hub} → ${home} ${when}: take WN ${s.flightNo} at ${clock(s.dep)}, ${gap}. ${later}`, warn: b.back.offDay });
-    lines.push(riskLine('Coming home', b.back));
-  } else if (b.back) {
-    const backFlights = `${b.back.flights} Southwest flight${b.back.flights === 1 ? '' : 's'}`;
-    lines.push(
-      b.back.offDay
-        ? { text: `Standby ${b.hub} → ${home} the next day (${day(b.back.date)}): ${backFlights}.`, warn: true }
-        : { text: `Standby ${b.hub} → ${home} ${day(b.back.date)}: ${backFlights}. Check your return lands early enough to make one.`, warn: true },
-    );
-    lines.push(riskLine('Coming home', b.back));
+/**
+ * What to tell someone about the standby on a buddy-pass trip: which Southwest
+ * flight to try each way, how it fits the tickets either side, and the odds.
+ */
+export function standbyLines(t) {
+  const i = t.parts.findIndex((x) => x.kind === 'standby');
+  if (i < 0) return [];
+  const sb = t.parts[i];
+  const before = t.parts[i - 1];
+  const after = t.parts[i + 1];
+  const lines = [legLine(sb.from, sb.to, sb.out, before?.segments.at(-1).arr, after?.segments[0].dep, false), riskLine('Going', sb.out)];
+  if (sb.back) {
+    // Coming home the order flips: the ticket after the standby going out lands first.
+    const lands = after ? after.returnSegments?.at(-1).arr ?? null : undefined;
+    const leaves = before ? before.returnSegments?.[0].dep ?? null : undefined;
+    lines.push(legLine(sb.to, sb.from, sb.back, lands, leaves, true), riskLine('Coming home', sb.back));
   }
   return lines;
+}
+
+/**
+ * One standby leg. `lands` is when the ticket before it lands and `leaves`
+ * when the one after it takes off: undefined when there's no such ticket,
+ * null when its times aren't known yet.
+ */
+function legLine(from, to, leg, lands, leaves, home) {
+  const count = `${leg.flights} Southwest flight${leg.flights === 1 ? '' : 's'}`;
+  const night = !leg.offDay ? '' : lands ? ` That's a night in ${from} first.` : leaves ? ` That's a night in ${to} before your flight.` : '';
+  const when = leg.offDay ? `${lands || !leaves ? 'the next day' : 'the day before'} (${day(leg.date)})` : day(leg.date);
+  if (!leg.suggested) {
+    const check = lands === null || leaves === null ? ' Check the times fit your other flight.' : '';
+    return { text: `Standby ${from} → ${to} ${when}: ${count}${leg.offDay ? ' that day' : ''}.${check}`, warn: Boolean(check) || (home && leg.offDay) };
+  }
+  const first = leg.suggested[0];
+  const last = leg.suggested[leg.suggested.length - 1];
+  const flights = leg.suggested.map((s) => `WN ${s.flightNo}`).join(', then ');
+  const via = leg.suggested.length > 1 ? ` via ${leg.suggested.slice(0, -1).map((s) => s.to).join(' and ')}` : '';
+  const gaps = [];
+  if (lands && !leg.offDay) gaps.push(`${duration(minutesBetween(lands, first.dep))} after you land at ${clock(lands)}`);
+  if (leaves && !leg.offDay) gaps.push(`${duration(minutesBetween(last.arr, leaves))} before your ${clock(leaves)} flight`);
+  const later =
+    leg.backups === 0 ? 'No later flight works if you are bumped.'
+    : `${leg.backups} later flight${leg.backups === 1 ? '' : 's'} also work${leg.backups === 1 ? 's' : ''} if you are bumped.`;
+  return {
+    text: `Standby ${from} → ${to} ${when}: take ${flights}${via} at ${clock(first.dep)}, landing ${clock(last.arr)}${gaps.length ? `, ${gaps.join(', ')}` : ''}.${night} ${later}`,
+    warn: home && leg.offDay,
+  };
 }
 
 const RISK_WORDS = { safe: 'Safe', tight: 'Tight', risky: 'Risky' };
@@ -283,8 +300,9 @@ const RISK_ORDER = { safe: 0, tight: 1, risky: 2 };
 
 /** The worse standby rating of a buddy trip's two legs; null for a ticket bought direct. */
 export function worstRisk(t) {
-  if (!t.buddy) return null;
-  const risks = [t.buddy.out.risk, t.buddy.back?.risk].filter(Boolean);
+  const sb = t.parts.find((x) => x.kind === 'standby');
+  if (!sb) return null;
+  const risks = [sb.out.risk, sb.back?.risk].filter(Boolean);
   return risks.sort((a, b) => RISK_ORDER[b] - RISK_ORDER[a])[0] ?? null;
 }
 
@@ -320,6 +338,13 @@ export function filterTrips(trips, f) {
     date: (a, b) => a.depart.localeCompare(b.depart) || a.total - b.total,
   }[f.sort] ?? (() => 0);
   return kept.sort(order);
+}
+
+/** A search's price on the list: the cheapest per person, which is $0 when standby goes the whole way. */
+export function listPrice(s) {
+  if (s.status === 'running') return '<span class="muted">Searching…</span>';
+  if (s.bestPerPerson === null || s.bestPerPerson === undefined) return '<span class="muted">No matches</span>';
+  return `<strong>${money(s.bestPerPerson)}</strong> <span class="muted small">/ person</span>`;
 }
 
 /** Above this share of failed lookups, a search's results are flagged as incomplete. */

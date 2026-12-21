@@ -111,7 +111,8 @@ describe('a search from start to finish', () => {
     const s = await getSearch(env.DB, id);
     expect(s).toMatchObject({ status: 'done', best_per_person: 600, alerted_per_person: 600, last_run_at: T0 });
     const [best] = await results(id);
-    expect(best).toMatchObject({ kind: 'buddy', from: 'DEN', total: 1200, savings: 1600, fetchedAt: T0 });
+    expect(best).toMatchObject({ kind: 'buddy', placement: 'first', from: 'SLC', total: 1200, savings: 1600, fetchedAt: T0 });
+    expect(best!.parts.map((x) => `${x.kind} ${x.from}>${x.to}`)).toEqual(['standby SLC>DEN', 'paid DEN>MAN']);
     expect(await progress(env.DB, id)).toEqual({ done: expect.any(Number), total: expect.any(Number), failed: 0 });
     const pr = await progress(env.DB, id);
     expect(pr.done).toBe(pr.total);
@@ -299,6 +300,30 @@ describe('watches', () => {
     expect(notices.map((n) => n.title)).toEqual(['Price drop: Test']);
   });
 
+  it('finds trips with standby first, last, in the middle and the whole way, and fetches the flights home for every ticket', async () => {
+    // Tickets from home land at 8:00, tickets from a hub leave at 14:00, and Southwest flies 10:00 to 11:00 everywhere.
+    const georgia = (l: Lookup): FareOption[] => {
+      if (l.airline === 'WN') return [southwest(l.from, l.to, `${l.date}T10:00`, `${l.date}T11:00`)];
+      if (l.from === 'SLC') return [nonstop(l.to === 'SAV' ? 800 : 100, l.from, l.to, `${l.date}T06:00`, 120)];
+      return [nonstop(300, l.from, l.to, `${l.date}T14:00`, 120)];
+    };
+    const { id } = await createSearch(env.DB, OWNER, params({ destinations: ['SAV'], hubs: ['ATL', 'DEN'], standby: undefined }), T0);
+    while ((await getSearch(env.DB, id))!.status === 'running') await scrape(T0, georgia);
+
+    const trips = await results(id);
+    const kinds = trips.map((t) => `${t.placement ?? 'cash'} ${t.perPerson}`);
+    expect(kinds.slice(0, 2)).toEqual(['whole 0', 'last 100']);
+    expect(kinds).toEqual(expect.arrayContaining(['first 300', 'cash 800']));
+    expect(trips[0]).toMatchObject({ total: 0, savings: 1600 });
+    expect(trips.every((t) => t.returnSegments !== null)).toBe(true);
+
+    // A standby in the middle needs its two tickets' flights home to meet the same day; here they can't, but both were asked for.
+    const homes = await env.DB.prepare("SELECT params FROM lookups WHERE json_extract(params, '$.kind') = 'back'").all<{ params: string }>();
+    const asked = homes.results.map((r) => JSON.parse(r.params) as Lookup).map((l) => `${l.from}>${l.to}`);
+    expect(asked).toEqual(expect.arrayContaining(['SLC>DEN', 'DEN>SAV', 'SLC>ATL', 'ATL>SAV']));
+    expect(trips.some((t) => t.placement === 'middle')).toBe(false);
+  });
+
   it('does not re-run a search that is not a watch', async () => {
     await createSearch(env.DB, OWNER, params({ buddyPass: false }), T0);
     await scrape(T0, priced(1000));
@@ -334,10 +359,11 @@ describe('rechecking when a search is opened', () => {
     const work = await claimWork(env.DB, 500, STALE);
     expect(work.lookups).toHaveLength(queued);
     const buddy = before.find((t) => t.kind === 'buddy')!;
+    const sb = buddy.parts.find((x) => x.kind === 'standby')!;
     const asked = work.lookups.map((l) => `${l.kind === 'back' ? 'home' : (l.airline ?? 'cash')} ${l.from}>${l.to}@${l.date}`);
     expect(asked).toContain(`cash DEN>MAN@${buddy.depart}`);
-    expect(asked).toContain(`WN SLC>DEN@${buddy.buddy!.out.date}`);
-    expect(asked).toContain(`WN DEN>SLC@${buddy.buddy!.back!.date}`);
+    expect(asked).toContain(`WN SLC>DEN@${sb.out.date}`);
+    expect(asked).toContain(`WN DEN>SLC@${sb.back!.date}`);
     expect(asked).toContain(`home DEN>MAN@${buddy.depart}`);
     // Only what the shown trips rest on: nothing like a whole new run.
     expect(queued).toBeLessThanOrEqual(RECHECK_TOP * 4);

@@ -66,10 +66,16 @@ const SEARCH = {
     travelers: { type: 'integer', minimum: 1, maximum: 9, description: 'Default 1' },
     buddyPass: {
       type: 'boolean',
-      description: 'Also try flying Southwest standby on a buddy pass from home to a hub, then buying a ticket on from there',
+      description: 'Also try flying Southwest standby on a buddy pass for part or all of the trip; see standby',
+    },
+    standby: {
+      type: 'array',
+      items: { type: 'string', enum: ['first', 'middle', 'last', 'whole'] },
+      description:
+        'Buddy pass: where the Southwest standby can go. first: home to a hub, then a ticket on. middle: a ticket to a hub, standby to another, a ticket on. last: a ticket to a hub, then standby to the destination. whole: standby all the way, free. Every change counts as a stop. Default all four',
     },
     home: { type: 'string', description: 'Airport code buddy-pass trips start and end at; default SLC' },
-    hubs: { type: 'array', items: { type: 'string' }, description: 'Southwest airports to try standby to; leave out for the usual ones' },
+    hubs: { type: 'array', items: { type: 'string' }, description: 'Southwest airports where standby meets a paid ticket; leave out for the usual ones' },
     watch: { type: 'boolean', description: 'Keep re-running and send a phone alert when the price drops' },
     targetPrice: { type: 'integer', minimum: 1, description: 'For a watch: always alert at or under this per-person price, in dollars' },
   },

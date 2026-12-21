@@ -40,6 +40,8 @@ export function params(over: Partial<SearchParams> = {}): SearchParams {
     maxHours: null,
     travelers: 2,
     buddyPass: true,
+    // Tests of one placement name it; this keeps older tests on the standby first that they were written for.
+    standby: ['first'],
     targetPrice: null,
     watch: false,
     ...over,

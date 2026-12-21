@@ -3,7 +3,8 @@ import type { Env } from './env';
 import { startScraper } from './github';
 import { parseSubscription, removeSubscription, saveSubscription, sendNotices } from './push';
 import { createSearch, deleteSearch, editSearch, getSearch, isoDay, listSearches, progress, recheck, startRun } from './store';
-import type { SearchParams } from './types';
+import { upgradeTrip } from './itinerary';
+import type { Itinerary, SearchParams } from './types';
 import { estimate, parseSearch } from './validate';
 
 export const json = (data: unknown, status = 200) => Response.json(data, { status });
@@ -77,16 +78,17 @@ export async function familyApi(req: Request, env: Env, ctx: ExecutionContext, m
       return json({ id: s.id });
     }
     if (!m[2] && req.method === 'GET') {
+      const params = JSON.parse(s.params) as SearchParams;
       return json({
         id: s.id,
         owner: s.owner,
-        params: JSON.parse(s.params) as SearchParams,
+        params,
         status: s.status,
         phase: s.phase,
         // Running again only because someone opened it, not a whole new run.
         rechecking: s.status === 'running' && s.last_recheck_at !== null && s.last_recheck_at >= (s.last_run_at ?? 0),
         progress: await progress(env.DB, s.id),
-        results: s.results ? JSON.parse(s.results) : [],
+        results: s.results ? (JSON.parse(s.results) as Itinerary[]).map((t) => upgradeTrip(params, t)) : [],
         bestPerPerson: s.best_per_person,
         lastRunAt: s.last_run_at,
       });

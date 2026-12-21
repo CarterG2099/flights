@@ -10,8 +10,8 @@ import {
   SERPAPI_MONTHLY_CAP,
   WATCH_INTERVAL_MS,
 } from './config';
-import { buildItineraries } from './itinerary';
-import { afterScouting, cashLookup, lookupKey, phase0, phase1, phase2, returnLookup, scouts, southwestLookup } from './plan';
+import { buildItineraries, upgradeTrip } from './itinerary';
+import { afterScouting, lookupKey, paidLookup, phase0, phase1, phase2, returnLookup, scouts, southwestLookup } from './plan';
 import type { FareOption, Itinerary, Lookup, SearchParams } from './types';
 
 export interface Notice {
@@ -141,8 +141,8 @@ export async function advance(db: D1Database, id: string, now: number): Promise<
       // Last, the flights home for the trips worth showing; then the results are built again with them.
       const homeward = trips
         .slice(0, FLIGHTS_HOME_TOP)
-        .filter((t) => t.ret !== null && t.returnSegments === null)
-        .map((t) => returnLookup(fareLookup(p, t), t.segments));
+        .flatMap((t) => t.parts)
+        .flatMap((x) => (x.kind === 'paid' && x.ret !== null && x.returnSegments === null ? [returnLookup(paidLookup(p, x), x.segments)] : []));
       const already = new Set(lookups.map(lookupKey));
       const next = homeward.filter((l) => !already.has(lookupKey(l)));
       if (next.length) {
@@ -224,11 +224,14 @@ export async function recheck(db: D1Database, id: string, now: number): Promise<
   const p = JSON.parse(s.params) as SearchParams;
   const wanted: Lookup[] = [];
   for (const t of (JSON.parse(s.results) as Itinerary[]).slice(0, RECHECK_TOP)) {
-    wanted.push(fareLookup(p, t));
-    if (t.ret) wanted.push(returnLookup(fareLookup(p, t), t.segments));
-    if (t.buddy) {
-      wanted.push(southwestLookup(p.home, t.buddy.hub, t.buddy.out.date));
-      if (t.buddy.back) wanted.push(southwestLookup(t.buddy.hub, p.home, t.buddy.back.date));
+    for (const x of upgradeTrip(p, t).parts) {
+      if (x.kind === 'paid') {
+        wanted.push(paidLookup(p, x));
+        if (x.ret) wanted.push(returnLookup(paidLookup(p, x), x.segments));
+      } else {
+        wanted.push(southwestLookup(p, x.from, x.to, x.out.date));
+        if (x.back) wanted.push(southwestLookup(p, x.to, x.from, x.back.date));
+      }
     }
   }
   const today = isoDay(now);
@@ -253,10 +256,6 @@ export async function recheck(db: D1Database, id: string, now: number): Promise<
 }
 
 /** The fare lookup a trip came from. */
-function fareLookup(p: SearchParams, t: Itinerary): Lookup {
-  return cashLookup(p, t.from, t.to, { depart: t.depart, ret: t.ret });
-}
-
 function dedupeByKey(ls: Lookup[]): Lookup[] {
   return [...new Map(ls.map((l) => [lookupKey(l), l])).values()];
 }

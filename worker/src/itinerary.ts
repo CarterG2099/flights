@@ -1,15 +1,30 @@
-import { HUB_BUFFER_MIN, MAX_RESULTS } from './config';
-import { fastestByRoute, legDuration, minutesBetween, passes, sensible, stopsOf } from './fares';
-import { addDays } from './dates';
-import { activeHubs, isFare, lookupKey, returnLookup, southwestLookup } from './plan';
-import type { BuddyLeg, FareOption, Itinerary, Lookup, SearchParams, Segment } from './types';
+import { HUB_BUFFER_MIN, MAX_RESULTS, SOUTHWEST } from './config';
+import { fastestByRoute, legDuration, minutesBetween, passes, sensible } from './fares';
+import { addDays, nightsAllowed } from './dates';
+import { activeHubs, isFare, lookupKey, placements, returnLookup, southwestLookup } from './plan';
+import type { BuddyLeg, FareOption, Itinerary, Lookup, PaidPart, Placement, SearchParams, Segment, StandbyPart, TripPart } from './types';
+
+/** The cheapest sensible ticket on one paid lookup, with what's needed to build trips from it. */
+interface Ticket {
+  part: PaidPart;
+  key: string;
+  hiddenCheaper: Itinerary['hiddenCheaper'];
+}
+
+/** A standby leg and the Southwest schedule it came from. */
+interface Found {
+  leg: BuddyLeg;
+  key: string;
+}
 
 /**
  * Turns fetched fares into ranked trips.
  *
- * A paid flight from one of your own airports is a plain cash trip. A paid
- * flight from a hub becomes a buddy-pass trip only when Southwest actually
- * flies home→hub that day (or the day before) and hub→home on the way back.
+ * A paid ticket from one of your own airports to a destination is a plain cash
+ * trip. With a buddy pass, Southwest standby can also go before a ticket
+ * (first), between two tickets (middle), after one (last) or the whole way,
+ * but only where Southwest actually flies at times that leave the hour at the
+ * hub, going and coming home.
  */
 export function buildItineraries(
   p: SearchParams,
@@ -17,34 +32,101 @@ export function buildItineraries(
   results: Map<string, FareOption[]>,
   fetchedAt: Map<string, number> = new Map(),
 ): Itinerary[] {
+  const where = placements(p);
   const origins = new Set(p.origins);
   const hubs = new Set(activeHubs(p));
-  const trips: Itinerary[] = [];
+  const destinations = new Set(p.destinations);
   const paid = lookups.filter(isFare);
   const fastest = fastestByRoute(paid.map((l) => ({ ...l, options: results.get(lookupKey(l)) ?? [] })), p);
+  const tickets = paid.map((l) => ticket(p, l, results, fastest)).filter((t) => t !== null);
+  const schedule = (from: string, to: string, date: string) => {
+    const key = lookupKey(southwestLookup(p, from, to, date));
+    return { key, flights: results.get(key) ?? [] };
+  };
+  const buffer = p.hubBufferMin ?? HUB_BUFFER_MIN;
+  // A trip's price is as old as the oldest fetch it rests on.
+  const seen = (keys: string[]) => {
+    const times = keys.map((k) => fetchedAt.get(k)).filter((t) => t !== undefined);
+    return times.length ? Math.min(...times) : null;
+  };
+  const trips: Itinerary[] = [];
+  const add = (placement: Placement | null, parts: TripPart[], keys: string[], hiddenCheaper: Itinerary['hiddenCheaper'], depart: string, ret: string | null) => {
+    trips.push(assemble(p, placement, parts, depart, ret, hiddenCheaper, seen(keys)));
+  };
 
-  for (const l of paid) {
-    const passing = (results.get(lookupKey(l)) ?? []).filter((o) => passes(o, p)).sort((a, b) => a.price - b.price);
-    const route = fastest.get(`${l.from}>${l.to}`);
-    const best = passing.find((o) => sensible(o, route, p));
-    if (!best) continue;
-    const skipped = passing[0]!;
-    const hiddenCheaper = skipped.price < best.price ? { perPerson: skipped.price, durationMin: legDuration(skipped.segments) } : null;
-    // A trip's price is as old as the oldest fetch it rests on.
-    const seen = (keys: string[]) => {
-      const times = keys.map((k) => fetchedAt.get(k)).filter((t) => t !== undefined);
-      return times.length ? Math.min(...times) : null;
-    };
-    // The flights home, once fetched for this outbound: the option priced like the outbound, or the cheapest.
-    const backKey = l.ret ? lookupKey(returnLookup(l, best.segments)) : null;
-    const homeward = backKey ? [...(results.get(backKey) ?? [])].sort((a, b) => a.price - b.price) : [];
-    const ret = homeward.find((o) => o.price === best.price) ?? homeward[0];
-    const returnSegments = ret ? ret.segments : null;
-    if (origins.has(l.from)) trips.push({ ...trip(p, l, best, null), returnSegments, hiddenCheaper, fetchedAt: seen([lookupKey(l)]) });
-    if (hubs.has(l.from)) {
-      const used: string[] = [lookupKey(l)];
-      const buddy = buddyLegs(p, l, best, results, used, returnSegments);
-      if (buddy) trips.push({ ...trip(p, l, best, buddy), returnSegments, hiddenCheaper, fetchedAt: seen(used) });
+  /**
+   * The standby from→to between `before` (the ticket flown first, if any) and
+   * `after` (the ticket flown next), going out and coming home, or null when
+   * Southwest has nothing that fits within the stops.
+   */
+  const standby = (from: string, to: string, before: PaidPart | null, after: PaidPart | null, day: string, ret: string | null) => {
+    const around = [before, after].filter((t) => t !== null);
+    // Each change between standby and a ticket is a stop, and so is each stop on a ticket.
+    const budget = (legs: (Segment[] | null)[]) =>
+      p.maxStops === null ? null : p.maxStops - around.length - legs.reduce((n, segs) => n + Math.max(0, (segs?.length ?? 1) - 1), 0);
+    const landed = before?.segments.at(-1)?.arr ?? null;
+    const leaves = after?.segments[0]?.dep ?? null;
+    // Without a ticket before it, a standby first can go the day before and wait at the hub; otherwise the day after.
+    const outDays = before ? [landed!.slice(0, 10), addDays(landed!.slice(0, 10), 1)] : after ? [day, addDays(day, -1)] : [day];
+    const out = standbyLeg(schedule, from, to, outDays, { landed, leaves }, buffer, budget(around.map((t) => t.segments)));
+    if (!out) return null;
+    const keys = [out.key];
+    if (!ret) return { part: { kind: 'standby', from, to, out: out.leg, back: null } as StandbyPart, keys };
+    // Coming home the order flips: `after`'s flight home comes before the standby, `before`'s after it.
+    const homeLanded = after ? (after.returnSegments?.at(-1)?.arr ?? 'unknown') : null;
+    const homeLeaves = before ? (before.returnSegments?.[0]?.dep ?? 'unknown') : null;
+    const known = homeLanded !== 'unknown' && homeLeaves !== 'unknown';
+    const anchor = homeLanded && homeLanded !== 'unknown' ? homeLanded.slice(0, 10) : homeLeaves && homeLeaves !== 'unknown' ? homeLeaves.slice(0, 10) : ret;
+    const backDays = !after && !before ? [anchor] : after ? [anchor, addDays(anchor, 1)] : [anchor, addDays(anchor, -1)];
+    const homeStops = budget(around.map((t) => t.returnSegments ?? t.segments));
+    const back = known
+      ? standbyLeg(schedule, to, from, backDays, { landed: homeLanded, leaves: homeLeaves }, buffer, homeStops)
+      : byDay(schedule, to, from, backDays, homeStops);
+    if (!back) return null;
+    keys.push(back.key);
+    return { part: { kind: 'standby', from, to, out: out.leg, back: back.leg } as StandbyPart, keys };
+  };
+
+  for (const t of tickets) {
+    const { part: tk } = t;
+    if (origins.has(tk.from) && destinations.has(tk.to)) add(null, [tk], [t.key], t.hiddenCheaper, tk.date, tk.ret);
+    if (where.has('first') && hubs.has(tk.from) && destinations.has(tk.to)) {
+      const sb = standby(p.home, tk.from, null, tk, tk.date, tk.ret);
+      if (sb) add('first', [sb.part, tk], [t.key, ...sb.keys], t.hiddenCheaper, tk.date, tk.ret);
+    }
+    if (where.has('last') && origins.has(tk.from) && hubs.has(tk.to)) {
+      for (const to of p.destinations) {
+        if (to === tk.to || to === tk.from) continue;
+        const sb = standby(tk.to, to, tk, null, tk.date, tk.ret);
+        if (sb) add('last', [tk, sb.part], [t.key, ...sb.keys], t.hiddenCheaper, tk.date, tk.ret);
+      }
+    }
+  }
+
+  if (where.has('middle')) {
+    const onward = tickets.filter((t) => hubs.has(t.part.from) && destinations.has(t.part.to));
+    for (const a of tickets.filter((t) => origins.has(t.part.from) && hubs.has(t.part.to))) {
+      for (const b of onward) {
+        const [x, y] = [a.part, b.part];
+        if (y.date !== x.date || y.ret !== x.ret || y.from === x.to || y.to === x.to || y.to === x.from) continue;
+        const sb = standby(x.to, y.from, x, y, x.date, x.ret);
+        if (sb) add('middle', [x, sb.part, y], [a.key, b.key, ...sb.keys], null, x.date, x.ret);
+      }
+    }
+  }
+
+  if (where.has('whole')) {
+    const days = (from: string, to: string) =>
+      lookups.filter((l) => l.airline === SOUTHWEST && l.from === from && l.to === to).map((l) => l.date);
+    for (const to of p.destinations) {
+      if (to === p.home) continue;
+      for (const day of new Set(days(p.home, to))) {
+        const rets = p.tripType === 'rt' ? [...new Set(days(to, p.home))].filter((r) => nightsAllowed(p, day, r)) : [null];
+        for (const ret of rets) {
+          const sb = standby(p.home, to, null, null, day, ret);
+          if (sb) add('whole', [sb.part], sb.keys, null, day, ret);
+        }
+      }
     }
   }
 
@@ -56,107 +138,91 @@ export function buildItineraries(
     if (t.kind === 'buddy' && cash !== undefined) t.savings = cash - t.total;
   }
 
+  // The cheapest of each way to go; among free ones, the one least likely to strand you.
   const bestPerRoute = new Map<string, Itinerary>();
-  for (const t of trips.sort((a, b) => a.total - b.total)) {
-    const k = `${t.kind}|${t.from}|${t.to}`;
+  for (const t of trips.sort((a, b) => a.total - b.total || riskRank(a) - riskRank(b) || a.depart.localeCompare(b.depart))) {
+    const k = `${t.placement}|${t.parts.map((x) => `${x.from}>${x.to}`).join('|')}`;
     if (!bestPerRoute.has(k)) bestPerRoute.set(k, t);
   }
   return [...bestPerRoute.values()].slice(0, MAX_RESULTS);
 }
 
-function buddyLegs(
-  p: SearchParams,
-  l: Lookup,
-  fare: FareOption,
-  results: Map<string, FareOption[]>,
-  used: string[],
-  returnSegments: Segment[] | null,
-): { hub: string; out: BuddyLeg; back: BuddyLeg | null } | null {
-  const hub = l.from;
-  const schedule = (from: string, to: string, date: string) => {
-    const key = lookupKey(southwestLookup(from, to, date));
-    return { key, flights: results.get(key) ?? [] };
+function ticket(p: SearchParams, l: Lookup, results: Map<string, FareOption[]>, fastest: Map<string, number>): Ticket | null {
+  const passing = (results.get(lookupKey(l)) ?? []).filter((o) => passes(o, p)).sort((a, b) => a.price - b.price);
+  const best = passing.find((o) => sensible(o, fastest.get(`${l.from}>${l.to}`), p));
+  if (!best) return null;
+  const skipped = passing[0]!;
+  const hiddenCheaper = skipped.price < best.price ? { perPerson: skipped.price, durationMin: legDuration(skipped.segments) } : null;
+  // The flights home, once fetched for this outbound: the option priced like the outbound, or the cheapest.
+  const backKey = l.ret ? lookupKey(returnLookup(l, best.segments)) : null;
+  const homeward = backKey ? [...(results.get(backKey) ?? [])].sort((a, b) => a.price - b.price) : [];
+  const ret = homeward.find((o) => o.price === best.price) ?? homeward[0];
+  return {
+    key: lookupKey(l),
+    hiddenCheaper,
+    part: {
+      kind: 'paid',
+      from: l.from,
+      to: l.to,
+      date: l.date,
+      ret: l.ret,
+      perPerson: best.price,
+      airlines: best.airlines,
+      segments: best.segments,
+      returnSegments: ret ? ret.segments : null,
+      googleUrl: googleFlightsUrl(l),
+    },
   };
-  const sameDayKey = schedule(p.home, hub, l.date);
-  const dayBeforeKey = schedule(p.home, hub, addDays(l.date, -1));
-  const sameDay = sameDayKey.flights;
-  const dayBefore = dayBeforeKey.flights;
-  const paidDeparts = fare.segments[0]!.dep;
-  const buffer = p.hubBufferMin ?? HUB_BUFFER_MIN;
+}
 
-  const landing = sameDay
-    .map((o) => o.segments[o.segments.length - 1])
-    .filter((s) => s !== undefined)
-    .sort((a, b) => a.dep.localeCompare(b.dep));
-  const inTime = landing.filter((s) => minutesBetween(s.arr, paidDeparts) >= buffer);
+type Schedule = (from: string, to: string, date: string) => { key: string; flights: FareOption[] };
 
-  let out: BuddyLeg;
-  if (inTime.length) {
-    const suggested = inTime[0]!;
-    const backups = inTime.length - 1;
-    const risk = backups >= 2 ? 'safe' : backups === 1 ? 'tight' : 'risky';
-    out = { date: l.date, flights: inTime.length, offDay: false, suggested, backups, risk, backupPrice: cheapestSeat(sameDay) };
-    used.push(sameDayKey.key);
-  } else if (dayBefore.length) {
-    // A night at the hub: any flight that day will do, and the next one is the fallback.
-    const risk = dayBefore.length >= 2 ? 'safe' : 'tight';
-    out = { date: addDays(l.date, -1), flights: dayBefore.length, offDay: true, suggested: null, backups: dayBefore.length - 1, risk, backupPrice: cheapestSeat(dayBefore) };
-    used.push(dayBeforeKey.key);
-  } else return null;
-
-  if (!l.ret) return { hub, out, back: null };
-  const lands = returnSegments?.[returnSegments.length - 1]?.arr;
-  if (lands) {
-    const back = homeAfterLanding(hub, p.home, lands, buffer, [l.ret, addDays(l.ret, 1)], schedule);
-    if (!back) return null;
-    used.push(back.key);
-    return { hub, out, back: back.leg };
+/**
+ * A standby leg from→to: the earliest Southwest flight that leaves `bufferMin`
+ * after `landed` (the ticket before it, local time at `from`) and lands
+ * `bufferMin` before `leaves` (the ticket after it, at `to`), with the later
+ * ones that also fit as fallbacks. The first of `days` is the trip's own day;
+ * the next is a night at the airport. Null when no day has a flight that fits.
+ */
+function standbyLeg(
+  schedule: Schedule,
+  from: string,
+  to: string,
+  days: string[],
+  { landed, leaves }: { landed: string | null; leaves: string | null },
+  bufferMin: number,
+  maxStops: number | null,
+): Found | null {
+  if (maxStops !== null && maxStops < 0) return null;
+  for (const [i, date] of days.entries()) {
+    const { key, flights } = schedule(from, to, date);
+    const fits = flights
+      .filter((o) => o.segments.length && (maxStops === null || o.segments.length - 1 <= maxStops))
+      .filter((o) => landed === null || minutesBetween(landed, o.segments[0]!.dep) >= bufferMin)
+      .filter((o) => leaves === null || minutesBetween(o.segments.at(-1)!.arr, leaves) >= bufferMin)
+      .sort((a, b) => a.segments[0]!.dep.localeCompare(b.segments[0]!.dep));
+    if (!fits.length) continue;
+    const offDay = i > 0;
+    const backups = fits.length - 1;
+    const risk = offDay ? (fits.length >= 2 ? 'safe' : 'tight') : backups >= 2 ? 'safe' : backups === 1 ? 'tight' : 'risky';
+    return { key, leg: { date, flights: fits.length, offDay, suggested: fits[0]!.segments, backups, risk, backupPrice: cheapestSeat(flights) } };
   }
-  // Until the flights home are fetched, the return can only be matched by day;
-  // the app tells you to check the landing time.
-  const homeKey = schedule(hub, p.home, l.ret);
-  const dayAfterKey = schedule(hub, p.home, addDays(l.ret, 1));
-  const home = homeKey.flights;
-  const dayAfter = dayAfterKey.flights;
-  let back: BuddyLeg;
-  // Without the return's landing time, the most flights that day is the best guide.
-  if (home.length) {
-    back = { date: l.ret, flights: home.length, offDay: false, suggested: null, backups: null, risk: home.length >= 3 ? 'safe' : 'tight', backupPrice: cheapestSeat(home) };
-    used.push(homeKey.key);
-  } else if (dayAfter.length) {
-    back = { date: addDays(l.ret, 1), flights: dayAfter.length, offDay: true, suggested: null, backups: dayAfter.length - 1, risk: 'tight', backupPrice: cheapestSeat(dayAfter) };
-    used.push(dayAfterKey.key);
-  } else return null;
-  return { hub, out, back };
+  return null;
 }
 
 /**
- * Standby home from the hub once the flight home has landed there (`lands`,
- * local time): the first Southwest flight leaving at least `bufferMin` later,
- * with the later ones as fallbacks, that day or else the next. `days` are the
- * dates whose schedules were fetched.
+ * Until a ticket's flights home are fetched, the standby home can only be
+ * matched by day; the most flights that day is the best guide, and the app
+ * says to check the times.
  */
-function homeAfterLanding(
-  hub: string,
-  home: string,
-  lands: string,
-  bufferMin: number,
-  days: string[],
-  schedule: (from: string, to: string, date: string) => { key: string; flights: FareOption[] },
-): { leg: BuddyLeg; key: string } | null {
-  const landDay = lands.slice(0, 10);
-  for (const date of [landDay, addDays(landDay, 1)]) {
-    if (!days.includes(date)) continue;
-    const { key, flights } = schedule(hub, home, date);
-    const offDay = date !== landDay;
-    const legs = flights
-      .flatMap((o) => o.segments.slice(0, 1))
-      .filter((s) => offDay || minutesBetween(lands, s.dep) >= bufferMin)
-      .sort((a, b) => a.dep.localeCompare(b.dep));
-    if (!legs.length) continue;
-    const backups = legs.length - 1;
-    const risk = offDay ? (legs.length >= 2 ? 'safe' : 'tight') : backups >= 2 ? 'safe' : backups === 1 ? 'tight' : 'risky';
-    return { key, leg: { date, flights: legs.length, offDay, suggested: legs[0]!, backups, risk, backupPrice: cheapestSeat(flights) } };
+function byDay(schedule: Schedule, from: string, to: string, days: string[], maxStops: number | null): Found | null {
+  if (maxStops !== null && maxStops < 0) return null;
+  for (const [i, date] of days.entries()) {
+    const { key, flights } = schedule(from, to, date);
+    const n = flights.filter((o) => o.segments.length && (maxStops === null || o.segments.length - 1 <= maxStops)).length;
+    if (!n) continue;
+    const offDay = i > 0;
+    return { key, leg: { date, flights: n, offDay, suggested: null, backups: null, risk: !offDay && n >= 3 ? 'safe' : 'tight', backupPrice: cheapestSeat(flights) } };
   }
   return null;
 }
@@ -166,27 +232,79 @@ function cheapestSeat(schedule: FareOption[]): number | null {
   return prices.length ? Math.min(...prices) : null;
 }
 
-function trip(p: SearchParams, l: Lookup, fare: FareOption, buddy: Itinerary['buddy']): Itinerary {
+const RISK_RANK = { safe: 0, tight: 1, risky: 2 };
+
+function riskRank(t: Itinerary): number {
+  const sb = t.parts.find((x) => x.kind === 'standby');
+  if (!sb) return 0;
+  return Math.max(RISK_RANK[sb.out.risk], sb.back ? RISK_RANK[sb.back.risk] : 0);
+}
+
+function assemble(
+  p: SearchParams,
+  placement: Placement | null,
+  parts: TripPart[],
+  depart: string,
+  ret: string | null,
+  hiddenCheaper: Itinerary['hiddenCheaper'],
+  fetchedAt: number | null,
+): Itinerary {
+  const tickets = parts.filter((x) => x.kind === 'paid');
+  const perPerson = tickets.reduce((n, x) => n + x.perPerson, 0);
+  const segments = parts.flatMap((x) => (x.kind === 'paid' ? x.segments : (x.out.suggested ?? [])));
+  const home = ret ? [...parts].reverse().map((x) => (x.kind === 'paid' ? x.returnSegments : (x.back?.suggested ?? null))) : [];
+  const airlines = [...new Set(parts.flatMap((x) => (x.kind === 'paid' ? x.airlines : ['Southwest'])))];
+  const first = parts[0]!;
+  const last = parts.at(-1)!;
   return {
-    kind: buddy ? 'buddy' : 'cash',
-    from: l.from,
-    to: l.to,
-    depart: l.date,
-    ret: l.ret,
-    perPerson: fare.price,
-    total: fare.price * p.travelers,
-    airlines: fare.airlines,
-    stops: stopsOf(fare),
-    durationMin: legDuration(fare.segments),
-    segments: fare.segments,
-    returnSegments: null,
-    buddy,
+    kind: placement ? 'buddy' : 'cash',
+    placement,
+    from: first.from,
+    to: last.to,
+    depart,
+    ret,
+    perPerson,
+    total: perPerson * p.travelers,
+    airlines,
+    stops: Math.max(0, segments.length - 1),
+    durationMin: legDuration(segments),
+    segments,
+    returnSegments: ret && home.every((s) => s !== null) ? home.flat() : null,
+    parts,
     savings: null,
-    hiddenCheaper: null,
-    fetchedAt: null,
-    googleUrl: googleFlightsUrl(l),
+    hiddenCheaper,
+    fetchedAt,
+    googleUrl: tickets[0]?.googleUrl ?? googleFlightsUrl(southwestLookup(p, first.from, last.to, depart)),
   };
 }
+
+/**
+ * Trips saved before they had parts: a ticket, with a nonstop standby from
+ * home first on a buddy-pass trip. Newer trips come back unchanged.
+ */
+export function upgradeTrip(p: SearchParams, t: Itinerary): Itinerary {
+  if (t.parts) return t;
+  const old = t as Itinerary & { buddy?: { hub: string; out: OldLeg; back: OldLeg | null } | null };
+  const ticket: PaidPart = {
+    kind: 'paid',
+    from: t.from,
+    to: t.to,
+    date: t.depart,
+    ret: t.ret,
+    perPerson: t.perPerson,
+    airlines: t.airlines,
+    segments: t.segments,
+    returnSegments: t.returnSegments,
+    googleUrl: t.googleUrl,
+  };
+  const { buddy, ...rest } = old;
+  if (!buddy) return { ...rest, placement: null, parts: [ticket] };
+  const leg = (l: OldLeg): BuddyLeg => ({ ...l, suggested: l.suggested ? [l.suggested] : null });
+  const sb: StandbyPart = { kind: 'standby', from: p.home, to: buddy.hub, out: leg(buddy.out), back: buddy.back ? leg(buddy.back) : null };
+  return { ...rest, placement: 'first', from: p.home, parts: [sb, ticket] };
+}
+
+type OldLeg = Omit<BuddyLeg, 'suggested'> & { suggested: Segment | null };
 
 export function googleFlightsUrl(l: Lookup): string {
   let q = `Flights from ${l.from} to ${l.to} on ${l.date}`;

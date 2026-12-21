@@ -1,6 +1,6 @@
 import { picker } from './picker.js';
 import { whereIs } from './places.js';
-import { addDays, blockedNote, DAYS, day, duration, esc, eta, filterTrips, formFields, money, needsHomeScreen, NO_FILTERS, returnLine, searchBody, seenAgo, standbyLines, upcomingMonths, vapidKeyBytes, whenText } from './ui.js';
+import { addDays, blockedNote, DAYS, listPrice, day, duration, esc, eta, filterTrips, formFields, money, needsHomeScreen, NO_FILTERS, returnLine, searchBody, seenAgo, standbyLines, upcomingMonths, vapidKeyBytes, whenText } from './ui.js';
 
 const app = document.getElementById('app');
 let me = null;
@@ -88,7 +88,7 @@ async function renderList() {
         const p = s.params;
         return `<a class="card" href="#/search/${s.id}" style="display:block;text-decoration:none;color:inherit">
           <div class="row"><span class="route">${esc(p.name)}</span>
-            <span>${s.status === 'running' ? '<span class="muted">Searching…</span>' : s.bestPerPerson ? `<strong>${money(s.bestPerPerson)}</strong> <span class="muted small">/ person</span>` : '<span class="muted">No matches</span>'}</span></div>
+            <span>${listPrice(s)}</span></div>
           <div class="muted small">${esc(whenText(p))} · ${esc(s.owner.split('@')[0])}
             ${p.watch ? '<span class="tag watch">Watching</span>' : ''}${p.buddyPass ? '<span class="tag buddy">Buddy pass</span>' : ''}</div>
         </a>`;
@@ -125,6 +125,13 @@ function whenSide(side, title, tomorrow, months) {
 }
 
 /** Puts saved values into the form's fields; the place pickers are filled separately. */
+const PLACEMENT_CHOICES = [
+  ['first', 'First: home to a hub, then a ticket'],
+  ['middle', 'Middle: between two tickets'],
+  ['last', 'Last: a ticket to a hub, then standby there'],
+  ['whole', 'The whole way, free'],
+];
+
 function fillForm(form, fields) {
   for (const [name, value] of Object.entries(fields)) {
     const el = form.elements[name];
@@ -187,10 +194,12 @@ async function renderForm(start = null, editing = null) {
       </fieldset>
 
       <fieldset><legend>Buddy pass</legend>
-        <label class="toggle"><input type="checkbox" name="buddyPass" checked> Also try flying Southwest standby to a bigger airport first</label>
+        <label class="toggle"><input type="checkbox" name="buddyPass" checked> Also try flying Southwest standby on a buddy pass</label>
         <div id="buddy-fields" class="grid">
+          <div class="field" style="grid-column: 1 / -1"><label>Where the standby can go <span class="hint">each change between standby and a ticket counts as a stop</span></label>
+            <div class="checks">${PLACEMENT_CHOICES.map(([value, label]) => `<label class="chip"><input type="checkbox" name="standby" value="${value}" checked> ${label}</label>`).join('')}</div></div>
           <div class="field"><label>Home</label><div id="home"></div></div>
-          <div class="field" style="grid-column: span 2"><label>Southwest cities to try</label><div id="hubs"></div></div>
+          <div class="field" style="grid-column: span 2"><label>Southwest hubs <span class="hint">where standby meets a ticket</span></label><div id="hubs"></div></div>
           <div class="field"><label>Time at the hub <span class="hint">minutes between the Southwest and the paid flight, each way</span></label><input type="number" name="hubBufferMin" value="60" min="0" max="720"></div>
         </div>
       </fieldset>
@@ -221,7 +230,7 @@ async function renderForm(start = null, editing = null) {
 
   const values = () => {
     const fd = new FormData(form);
-    const multi = Object.fromEntries(['leaveMonths', 'leaveDays', 'retMonths', 'retDays'].map((k) => [k, fd.getAll(k)]));
+    const multi = Object.fromEntries(['leaveMonths', 'leaveDays', 'retMonths', 'retDays', 'standby'].map((k) => [k, fd.getAll(k)]));
     return searchBody({
       ...Object.fromEntries(fd),
       ...multi,
@@ -302,14 +311,11 @@ async function renderForm(start = null, editing = null) {
 function tripCard(t, s, data) {
   const from = whereIs(data, t.from);
   const to = whereIs(data, t.to);
-  const route =
-    t.kind === 'buddy'
-      ? `${esc(s.params.home)} <span class="muted">⇢ standby ⇢</span> ${esc(t.from)} → ${esc(t.to)}`
-      : `${esc(t.from)} → ${esc(t.to)}`;
+  const route = esc(t.parts[0].from) + t.parts.map((x) => (x.kind === 'standby' ? ` <span class="muted">⇢ standby ⇢</span> ` : ' → ') + esc(x.to)).join('');
   const dates = t.ret ? `${day(t.depart)} – ${day(t.ret)}` : `${day(t.depart)}, one way`;
   const stops = t.stops === 0 ? 'Nonstop' : `${t.stops} stop${t.stops === 1 ? '' : 's'}`;
-  const standby = t.buddy
-    ? `<div class="standby">${standbyLines(t, s.params.home)
+  const standby = t.kind === 'buddy'
+    ? `<div class="standby">${standbyLines(t)
         .filter((l) => l.text)
         .map((l) => `<div class="${l.warn ? 'warn' : ''}">${esc(l.text)}</div>`)
         .join('')}</div>`

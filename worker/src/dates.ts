@@ -47,16 +47,17 @@ export function datePairs(p: SearchParams, today: string): DatePair[] {
   if (p.ret === null) return leaves.map((depart) => ({ depart, ret: null }));
   const rets = datesFor(p.ret);
   const out: DatePair[] = [];
-  for (const depart of leaves) {
-    for (const ret of rets) {
-      const n = daysBetween(depart, ret);
-      if (n < 1) continue;
-      if (p.minNights !== null && n < p.minNights) continue;
-      if (p.maxNights !== null && n > p.maxNights) continue;
-      out.push({ depart, ret });
-    }
-  }
+  for (const depart of leaves) for (const ret of rets) if (nightsAllowed(p, depart, ret)) out.push({ depart, ret });
   return out;
+}
+
+/** Whether leaving on `depart` and coming back on `ret` fits the search's nights. */
+export function nightsAllowed(p: SearchParams, depart: string, ret: string): boolean {
+  const n = daysBetween(depart, ret);
+  if (n < 1) return false;
+  if (p.minNights !== null && n < p.minNights) return false;
+  if (p.maxNights !== null && n > p.maxNights) return false;
+  return true;
 }
 
 /**

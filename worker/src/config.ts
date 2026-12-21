@@ -1,3 +1,5 @@
+import type { Placement } from './types';
+
 /**
  * Big Southwest cities with plenty of onward flights. These are starting
  * suggestions only: the app checks Southwest's actual schedule from home and
@@ -6,6 +8,9 @@
 export const DEFAULT_HUBS = ['DEN', 'LAX', 'LAS', 'PHX', 'SFO', 'SEA', 'ORD', 'ATL'];
 
 export const SOUTHWEST = 'WN';
+
+/** Every place a standby flight can go in a trip; new searches try them all. */
+export const PLACEMENTS: Placement[] = ['first', 'middle', 'last', 'whole'];
 
 /** The GitHub repo and workflow the Worker starts to fetch fares. */
 export const SCRAPER_REPO = 'CarterG2099/flights';

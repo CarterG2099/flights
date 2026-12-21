@@ -1,8 +1,8 @@
-import { DEFAULT_HUBS, HUB_BUFFER_MIN, MAX_LOOKUPS_PER_SEARCH, REFINE_TOP_ROUTES } from './config';
+import { DEFAULT_HUBS, HUB_BUFFER_MIN, MAX_LOOKUPS_PER_SEARCH, PLACEMENTS, REFINE_TOP_ROUTES } from './config';
 import { datePairs, datesFor, daysBetween, refinePairs, samplesPerRoute } from './dates';
 import { phase1, routes } from './plan';
 import { expand, normalizePick, pickName } from './places';
-import type { DateRule, SearchParams } from './types';
+import type { DateRule, Placement, SearchParams } from './types';
 
 const AIRPORT = /^[A-Z]{3}$/;
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
@@ -114,6 +114,11 @@ export function parseSearch(body: unknown, today: string): Parsed {
 
   const buddyPass = b.buddyPass === true;
   if (originPicks.length === 0 && !buddyPass) return { ok: false, error: 'Add at least one airport to fly from' };
+  const standby = b.standby === undefined ? PLACEMENTS : b.standby;
+  if (!Array.isArray(standby) || !standby.every((x) => PLACEMENTS.includes(x as Placement))) {
+    return { ok: false, error: `Standby can go ${PLACEMENTS.join(', ')}` };
+  }
+  if (buddyPass && standby.length === 0) return { ok: false, error: 'Pick at least one place for the Southwest standby to go' };
 
   const params: SearchParams = {
     name: String(b.name ?? '').trim().slice(0, 80),
@@ -134,6 +139,8 @@ export function parseSearch(body: unknown, today: string): Parsed {
     hubBufferMin,
     travelers,
     buddyPass,
+    // In the usual order, whatever order they came in.
+    standby: PLACEMENTS.filter((x) => standby.includes(x)),
     targetPrice,
     watch: b.watch === true,
   };
