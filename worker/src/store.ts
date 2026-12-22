@@ -156,26 +156,34 @@ export async function advance(db: D1Database, id: string, now: number): Promise<
 }
 
 async function finish(db: D1Database, s: SearchRow, p: SearchParams, trips: Itinerary[], now: number): Promise<Notice[]> {
-  const best = trips.length ? Math.min(...trips.map((t) => t.perPerson)) : null;
+  const cheapest = (ts: Itinerary[]) => (ts.length ? Math.min(...ts.map((t) => t.perPerson)) : null);
+  const best = cheapest(trips);
+  // Standby the whole way is always free, so alerts follow the cheapest trip with a ticket to buy.
+  const ticketBest = cheapest(trips.filter((t) => t.parts.some((x) => x.kind === 'paid')));
   const notices: Notice[] = [];
   let alerted = s.alerted_per_person;
   const url = `/#/search/${s.id}`;
 
   if (s.last_run_at === null) {
+    const free = best !== null && (ticketBest === null || best < ticketBest) ? ' Standby the whole way is free.' : '';
     notices.push({
       owner: s.owner,
       title: `Results ready: ${p.name}`,
-      body: best === null ? 'No flights matched. Try looser limits or more dates.' : `Cheapest is $${best} per person.`,
+      body: best === null
+        ? 'No flights matched. Try looser limits or more dates.'
+        : ticketBest === null
+          ? 'Only standby the whole way, which is free.'
+          : `Cheapest is $${ticketBest} per person.${free}`,
       url,
     });
-    alerted = best;
-  } else if (p.watch && best !== null) {
-    const dropped = alerted === null || best <= alerted * (1 - DROP_ALERT_FRACTION);
-    const hitTarget = p.targetPrice !== null && best <= p.targetPrice && (alerted === null || alerted > p.targetPrice);
+    alerted = ticketBest;
+  } else if (p.watch && ticketBest !== null) {
+    const dropped = alerted === null || ticketBest <= alerted * (1 - DROP_ALERT_FRACTION);
+    const hitTarget = p.targetPrice !== null && ticketBest <= p.targetPrice && (alerted === null || alerted > p.targetPrice);
     if (dropped || hitTarget) {
       const was = alerted === null ? '' : ` (was $${alerted})`;
-      notices.push({ owner: s.owner, title: `Price drop: ${p.name}`, body: `Now $${best} per person${was}.`, url });
-      alerted = best;
+      notices.push({ owner: s.owner, title: `Price drop: ${p.name}`, body: `Now $${ticketBest} per person${was}.`, url });
+      alerted = ticketBest;
     }
   }
 

@@ -324,6 +324,25 @@ describe('watches', () => {
     expect(trips.some((t) => t.placement === 'middle')).toBe(false);
   });
 
+  it('alerts on the cheapest trip with a ticket, since standby the whole way is always free', async () => {
+    const fares = (cut: number) => (l: Lookup): FareOption[] =>
+      l.airline === 'WN'
+        ? [southwest(l.from, l.to, `${l.date}T10:00`, `${l.date}T11:00`)]
+        : [nonstop(l.from === 'SLC' ? 1000 - cut : 300, l.from, l.to, `${l.date}T${l.from === 'SLC' ? '06' : '14'}:00`, 120)];
+    const { id } = await createSearch(env.DB, OWNER, params({ watch: true, destinations: ['SAV'], hubs: ['DEN'], standby: ['whole'] }), T0);
+    const run = async (at: number, cut: number) => {
+      const notices = [];
+      do notices.push(...(await scrape(at, fares(cut))).notices);
+      while ((await getSearch(env.DB, id))!.status === 'running');
+      return notices;
+    };
+
+    expect((await run(T0, 0)).map((n) => n.body)).toEqual(['Cheapest is $1000 per person. Standby the whole way is free.']);
+    expect(await getSearch(env.DB, id)).toMatchObject({ best_per_person: 0, alerted_per_person: 1000 });
+    expect(await run(later, 0)).toEqual([]);
+    expect((await run(later + WATCH_INTERVAL_MS + 1, 100)).map((n) => n.body)).toEqual(['Now $900 per person (was $1000).']);
+  });
+
   it('does not re-run a search that is not a watch', async () => {
     await createSearch(env.DB, OWNER, params({ buddyPass: false }), T0);
     await scrape(T0, priced(1000));
