@@ -1,6 +1,6 @@
 import { picker } from './picker.js';
 import { whereIs } from './places.js';
-import { addDays, blockedNote, DAYS, listPrice, day, duration, esc, eta, filterTrips, formFields, money, needsHomeScreen, NO_FILTERS, returnLine, searchBody, seenAgo, standbyLines, upcomingMonths, vapidKeyBytes, whenText } from './ui.js';
+import { addDays, blockedNote, DAYS, listPrice, duration, esc, eta, filterTrips, flightLegs, formFields, money, needsHomeScreen, NO_FILTERS, searchBody, seenAgo, standbyLines, upcomingMonths, vapidKeyBytes, whenText } from './ui.js';
 
 const app = document.getElementById('app');
 let me = null;
@@ -312,26 +312,35 @@ function tripCard(t, s, data) {
   const from = whereIs(data, t.from);
   const to = whereIs(data, t.to);
   const route = esc(t.parts[0].from) + t.parts.map((x) => (x.kind === 'standby' ? ` <span class="muted">⇢ standby ⇢</span> ` : ' → ') + esc(x.to)).join('');
-  const dates = t.ret ? `${day(t.depart)} – ${day(t.ret)}` : `${day(t.depart)}, one way`;
-  const stops = t.stops === 0 ? 'Nonstop' : `${t.stops} stop${t.stops === 1 ? '' : 's'}`;
   const standby = t.kind === 'buddy'
     ? `<div class="standby">${standbyLines(t)
         .filter((l) => l.text)
         .map((l) => `<div class="${l.warn ? 'warn' : ''}">${esc(l.text)}</div>`)
         .join('')}</div>`
     : '';
+  const legs = flightLegs(t)
+    .map((l) => `<div class="leg">
+      <div class="leg-head">${esc(l.label)} · ${esc(l.day)}</div>
+      ${l.pending
+        ? `<div class="muted small">${esc(l.pending)}</div>`
+        : `<div class="leg-times"><strong>${esc(l.leaves)}</strong> ${esc(l.from)} → <strong>${esc(l.lands)}</strong> ${esc(l.to)}${l.landsDay ? ` <span class="muted small">${esc(l.landsDay)}</span>` : ''}</div>
+      <div class="muted small">${esc(l.details)}</div>`}
+    </div>`)
+    .join('');
   return `<div class="card">
-    <div class="row">
-      <div><span class="tag ${t.kind}">${t.kind === 'buddy' ? 'Buddy pass' : 'Buy direct'}</span><span class="route">${route}</span></div>
-      <div class="price">${money(t.total)}</div>
+    <div class="trip-head">
+      <div>
+        <div><span class="tag ${t.kind}">${t.kind === 'buddy' ? 'Buddy pass' : 'Buy direct'}</span><span class="route">${route}</span></div>
+        ${from || to ? `<div class="where">${esc(from || t.from)} → <strong>${esc(to || t.to)}</strong></div>` : ''}
+      </div>
+      <div class="trip-price">
+        <div class="price">${money(t.total)}</div>
+        <div class="muted small">${money(t.perPerson)} / person</div>
+        ${t.fetchedAt ? `<div class="muted small">${seenAgo(t.fetchedAt, Date.now())}</div>` : ''}
+      </div>
     </div>
-    ${from || to ? `<div class="where">${esc(from || t.from)} → <strong>${esc(to || t.to)}</strong></div>` : ''}
-    <div class="row muted small">
-      <span>${dates} · ${esc(t.airlines.join(', '))} · ${stops} · ${duration(t.durationMin)}</span>
-      <span>${money(t.perPerson)} / person${t.fetchedAt ? ` · ${seenAgo(t.fetchedAt, Date.now())}` : ''}</span>
-    </div>
-    ${returnLine(t) ? `<div class="muted small">${esc(returnLine(t))}</div>` : ''}
-    ${t.hiddenCheaper ? `<div class="muted small">A slower trip for ${money(t.hiddenCheaper.perPerson)} / person (${duration(t.hiddenCheaper.durationMin)} each way) is hidden.</div>` : ''}
+    <div class="legs">${legs}</div>
+    ${t.hiddenCheaper ? `<div class="muted small" style="margin-top:8px">A slower trip for ${money(t.hiddenCheaper.perPerson)} / person (${duration(t.hiddenCheaper.durationMin)} each way) is hidden.</div>` : ''}
     ${t.savings > 0 ? `<div class="save">Saves ${money(t.savings)} over buying a ticket there from your own airports</div>` : ''}
     ${standby}
     <div style="margin-top:10px"><a class="button secondary" href="${esc(t.googleUrl)}" target="_blank" rel="noopener">Open in Google Flights</a></div>

@@ -170,7 +170,7 @@ function ticket(p: SearchParams, l: Lookup, results: Map<string, FareOption[]>, 
       airlines: best.airlines,
       segments: best.segments,
       returnSegments: ret ? ret.segments : null,
-      googleUrl: googleFlightsUrl(l),
+      googleUrl: googleBookingUrl(l, best.segments, ret ? ret.segments : null) ?? googleFlightsUrl(l),
     },
   };
 }
@@ -305,6 +305,64 @@ export function upgradeTrip(p: SearchParams, t: Itinerary): Itinerary {
 }
 
 type OldLeg = Omit<BuddyLeg, 'suggested'> & { suggested: Segment | null };
+
+/**
+ * Google Flights' booking page for these exact flights, where the ways to buy
+ * them are listed. Its `tfs` is the same encoding Google's own page uses (as
+ * the scraper's flight library builds it). Null when a flight number is missing
+ * or the flights home aren't known yet.
+ */
+export function googleBookingUrl(l: Lookup, out: Segment[], back: Segment[] | null): string | null {
+  const legs: [string, Segment[]][] = [[l.date, out]];
+  if (l.ret) {
+    if (!back) return null;
+    legs.push([l.ret, back]);
+  }
+  if (legs.some(([, segs]) => !segs.length || segs.some((s) => !s.flightNo || !s.airline))) return null;
+  const airport = (code: string) => [...varintField(1, 1n), ...lenField(2, text(code))];
+  const flight = (s: Segment) => [
+    ...lenField(1, text(s.from)),
+    ...lenField(2, text(s.dep.slice(0, 10))),
+    ...lenField(3, text(s.to)),
+    ...lenField(5, text(s.airline)),
+    ...lenField(6, text(s.flightNo)),
+  ];
+  const leg = (date: string, segs: Segment[]) => [
+    ...lenField(2, text(date)),
+    ...segs.flatMap((s) => lenField(4, flight(s))),
+    ...lenField(13, airport(segs[0]!.from)),
+    ...lenField(14, airport(segs.at(-1)!.to)),
+  ];
+  // Google's "any number of stops" is the largest 64-bit number.
+  const maxStops = l.maxStops === null ? (1n << 64n) - 1n : BigInt(l.maxStops);
+  const payload = [
+    ...varintField(1, 28n),
+    ...varintField(2, l.ret ? 2n : 1n),
+    ...legs.flatMap(([date, segs]) => lenField(3, leg(date, segs))),
+    ...varintField(8, 1n),
+    ...varintField(9, 1n),
+    ...varintField(14, 1n),
+    ...lenField(16, varintField(1, maxStops)),
+    ...varintField(19, l.ret ? 1n : 2n),
+  ];
+  const tfs = btoa(String.fromCharCode(...payload)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return `https://www.google.com/travel/flights/booking?tfs=${tfs}&hl=en&curr=USD`;
+}
+
+const text = (s: string) => [...new TextEncoder().encode(s)];
+
+function varint(n: bigint): number[] {
+  const out: number[] = [];
+  while (n > 0x7fn) {
+    out.push(Number(n & 0x7fn) | 0x80);
+    n >>= 7n;
+  }
+  out.push(Number(n));
+  return out;
+}
+
+const varintField = (field: number, n: bigint) => [...varint(BigInt(field << 3)), ...varint(n)];
+const lenField = (field: number, data: number[]) => [...varint(BigInt((field << 3) | 2)), ...varint(BigInt(data.length)), ...data];
 
 export function googleFlightsUrl(l: Lookup): string {
   let q = `Flights from ${l.from} to ${l.to} on ${l.date}`;

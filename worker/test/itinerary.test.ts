@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildItineraries, googleFlightsUrl, upgradeTrip } from '../src/itinerary';
+import { buildItineraries, googleBookingUrl, googleFlightsUrl, upgradeTrip } from '../src/itinerary';
 import { cashLookup, lookupKey, returnLookup, southwestLookup } from '../src/plan';
 import type { FareOption, Itinerary, Lookup, SearchParams, StandbyPart } from '../src/types';
 import { exact, nonstop, opt, params, seg, southwest } from './fixtures';
@@ -264,6 +264,43 @@ describe('buildItineraries', () => {
     expect(googleFlightsUrl(denMan)).toBe(
       'https://www.google.com/travel/flights?q=Flights%20from%20DEN%20to%20MAN%20on%202027-04-10%20through%202027-04-20',
     );
+  });
+});
+
+describe("Google Flights' booking page for the exact flights", () => {
+  const f9 = (from: string, to: string, dep: string, no: string) => seg(from, to, dep, dep, 60, 'F9', no);
+  const pdxAtl: Lookup = { kind: 'rt', from: 'PDX', to: 'ATL', date: '2026-12-31', ret: '2027-01-03', maxStops: null, airline: null };
+  const out = [f9('PDX', 'DEN', '2026-12-31T06:00', '4184'), f9('DEN', 'ATL', '2026-12-31T11:00', '1235')];
+  const back = [f9('ATL', 'DEN', '2027-01-03T20:40', '2001'), f9('DEN', 'PDX', '2027-01-04T01:00', '77')];
+
+  // Both links are what the scraper's flight library (fast_flights build_booking_tfs) makes for the same flights.
+  it('encodes a round trip like Google does', () => {
+    expect(googleBookingUrl(pdxAtl, out, back)).toBe(
+      'https://www.google.com/travel/flights/booking?tfs=CBwQAhpiEgoyMDI2LTEyLTMxIiAKA1BEWBIKMjAyNi0xMi0zMRoDREVOKgJGOTIENDE4NCIgCgNERU4SCjIwMjYtMTItMzEaA0FUTCoCRjkyBDEyMzVqBwgBEgNQRFhyBwgBEgNBVEwaYBIKMjAyNy0wMS0wMyIgCgNBVEwSCjIwMjctMDEtMDMaA0RFTioCRjkyBDIwMDEiHgoDREVOEgoyMDI3LTAxLTA0GgNQRFgqAkY5MgI3N2oHCAESA0FUTHIHCAESA1BEWEABSAFwAYIBCwj___________8BmAEB&hl=en&curr=USD',
+    );
+  });
+
+  it('encodes a one-way trip with a stop limit like Google does', () => {
+    const seaAtl: Lookup = { kind: 'ow', from: 'SEA', to: 'ATL', date: '2026-12-31', ret: null, maxStops: 1, airline: null };
+    expect(googleBookingUrl(seaAtl, [seg('SEA', 'ATL', '2026-12-31T08:00', '2026-12-31T16:00', 300, 'DL', '554')], null)).toBe(
+      'https://www.google.com/travel/flights/booking?tfs=CBwQARo_EgoyMDI2LTEyLTMxIh8KA1NFQRIKMjAyNi0xMi0zMRoDQVRMKgJETDIDNTU0agcIARIDU0VBcgcIARIDQVRMQAFIAXABggECCAGYAQI&hl=en&curr=USD',
+    );
+  });
+
+  it('has none until the flights home are known, or when a flight number is missing', () => {
+    expect(googleBookingUrl(pdxAtl, out, null)).toBeNull();
+    expect(googleBookingUrl(pdxAtl, [out[0]!, { ...out[1]!, flightNo: '' }], back)).toBeNull();
+  });
+
+  it('is where a ticket links once its flights home are known, and the search until then', () => {
+    const delta = nonstop(1400, 'SLC', 'MAN', '2027-04-10T09:00');
+    const home = returnLookup(slcMan, delta.segments);
+    const cash = params({ buddyPass: false });
+    const [before] = build([[slcMan, [delta]]], [slcMan, home], cash);
+    expect(before!.googleUrl).toBe(googleFlightsUrl(slcMan));
+    const [after] = build([[slcMan, [delta]], [home, [nonstop(1400, 'MAN', 'SLC', '2027-04-20T10:00')]]], [slcMan, home], cash);
+    expect(after!.googleUrl).toBe(googleBookingUrl(slcMan, delta.segments, after!.returnSegments));
+    expect(after!.googleUrl).toMatch(/^https:\/\/www\.google\.com\/travel\/flights\/booking\?tfs=/);
   });
 });
 

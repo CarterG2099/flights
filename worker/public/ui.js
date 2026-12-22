@@ -187,16 +187,53 @@ export function eta(lookups) {
   return `about ${hours} hour${hours === 1 ? '' : 's'}`;
 }
 
-/** "Return Tue, Apr 20: leaves 12:50am, lands 12:54pm · 1 stop · LATAM, Delta", or '' before the flights home are known. */
-export function returnLine(t) {
-  const segs = t.returnSegments;
-  if (!segs || !segs.length) return '';
+/** Names for the airline codes Google gives each flight; others show as the code alone. */
+const AIRLINE_NAMES = {
+  AA: 'American', AS: 'Alaska', B6: 'JetBlue', DL: 'Delta', F9: 'Frontier', G4: 'Allegiant', HA: 'Hawaiian',
+  NK: 'Spirit', SY: 'Sun Country', UA: 'United', WN: 'Southwest', AC: 'Air Canada', WS: 'WestJet',
+  AM: 'Aeromexico', Y4: 'Volaris', LA: 'LATAM', AV: 'Avianca', CM: 'Copa', BA: 'British Airways',
+  AF: 'Air France', KL: 'KLM', LH: 'Lufthansa', OO: 'SkyWest', '9E': 'Endeavor', YX: 'Republic',
+  MQ: 'Envoy', OH: 'PSA', QX: 'Horizon', YV: 'Mesa', G7: 'GoJet', ZW: 'Air Wisconsin', C5: 'CommuteAir',
+};
+
+/** "Frontier F9 4184, F9 1235": each flight, with the airline's name wherever it changes. */
+export function flightNumbers(segs) {
+  return segs
+    .map((s, i) => {
+      const name = i === 0 || segs[i - 1].airline !== s.airline ? AIRLINE_NAMES[s.airline] : undefined;
+      return `${name ? `${name} ` : ''}${s.airline} ${s.flightNo}`.trim();
+    })
+    .join(', ');
+}
+
+/**
+ * Each way of a trip, for the card: a heading with the day, the takeoff and
+ * landing, and a line of how long, where it stops and the flight numbers.
+ * A way whose flights aren't known yet says so instead.
+ */
+export function flightLegs(t) {
+  const legs = [leg('Going', t.depart, t.segments, 'Flight times not known yet')];
+  if (t.ret) legs.push(leg('Return', t.ret, t.returnSegments, 'Flights home not looked up yet'));
+  return legs;
+}
+
+function leg(label, date, segs, unknown) {
+  if (!segs || !segs.length) return { label, day: day(date), pending: unknown };
   const first = segs[0];
   const last = segs[segs.length - 1];
-  const stops = segs.length === 1 ? 'Nonstop' : `${segs.length - 1} stop${segs.length === 2 ? '' : 's'}`;
-  const nextDay = last.arr.slice(0, 10) !== first.dep.slice(0, 10) ? ` ${day(last.arr.slice(0, 10))}` : '';
-  const airlines = [...new Set(segs.map((s) => s.airline))].join(', ');
-  return `Return ${day(first.dep.slice(0, 10))}: leaves ${first.from} ${clock(first.dep)}, lands ${last.to} ${clock(last.arr)}${nextDay} · ${stops} · ${airlines}`;
+  const via = segs.slice(0, -1).map((s) => s.to).join(', ');
+  const stops = segs.length === 1 ? 'Nonstop' : `${segs.length - 1} stop${segs.length === 2 ? '' : 's'} in ${via}`;
+  const landsDay = last.arr.slice(0, 10) !== first.dep.slice(0, 10) ? day(last.arr.slice(0, 10)) : '';
+  return {
+    label,
+    day: day(first.dep.slice(0, 10)),
+    leaves: clock(first.dep),
+    from: first.from,
+    lands: clock(last.arr),
+    to: last.to,
+    landsDay,
+    details: `${duration(legMinutes(segs))} · ${stops} · ${flightNumbers(segs)}`,
+  };
 }
 
 /** "price seen 3 h ago", from when a fare was fetched (ms) and now (ms). */

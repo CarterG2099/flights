@@ -294,20 +294,50 @@ describe('seenAgo', () => {
   });
 });
 
-describe('returnLine', () => {
-  it('sums up the flights home, with the landing day when it is a later one', () => {
-    const t = {
-      returnSegments: [
-        seg('LIM', 'LAX', '2027-03-20T23:50', '2027-03-21T07:50', 480, 'LA', '2478'),
-        seg('LAX', 'SLC', '2027-03-21T09:57', '2027-03-21T12:54', 117, 'DL', '1106'),
-      ],
-    } as unknown as Itinerary;
-    expect(ui.returnLine(t)).toBe('Return Sat, Mar 20: leaves LIM 11:50pm, lands SLC 12:54pm Sun, Mar 21 · 1 stop · LA, DL');
+describe('flightLegs', () => {
+  const out = [
+    seg('PDX', 'DEN', '2026-12-31T06:00', '2026-12-31T09:30', 150, 'F9', '4184'),
+    seg('DEN', 'ATL', '2026-12-31T10:40', '2026-12-31T15:57', 197, 'F9', '1235'),
+  ];
+  const home = [
+    seg('ATL', 'LAX', '2027-01-03T23:50', '2027-01-04T01:50', 300, 'DL', '2478'),
+    seg('LAX', 'PDX', '2027-01-04T03:57', '2027-01-04T06:18', 141, 'AS', '1106'),
+  ];
+  const trip = (over: object) => ({ depart: '2026-12-31', ret: '2027-01-03', segments: out, returnSegments: home, ...over }) as unknown as Itinerary;
+
+  it('gives each way its day, takeoff and landing, and how long, where it stops and the flight numbers', () => {
+    expect(ui.flightLegs(trip({}))).toEqual([
+      { label: 'Going', day: 'Thu, Dec 31', leaves: '6:00am', from: 'PDX', lands: '3:57pm', to: 'ATL', landsDay: '', details: '6h 57m · 1 stop in DEN · Frontier F9 4184, F9 1235' },
+      { label: 'Return', day: 'Sun, Jan 3', leaves: '11:50pm', from: 'ATL', lands: '6:18am', to: 'PDX', landsDay: 'Mon, Jan 4', details: '9h 28m · 1 stop in LAX · Delta DL 2478, Alaska AS 1106' },
+    ]);
   });
 
-  it('is empty until the flights home are known', () => {
-    expect(ui.returnLine({ returnSegments: null } as unknown as Itinerary)).toBe('');
-    expect(ui.returnLine({} as unknown as Itinerary)).toBe('');
+  it('says nonstop for one flight, and lists every stop', () => {
+    const nonstop = [seg('SEA', 'ATL', '2026-12-31T08:00', '2026-12-31T16:10', 310, 'DL', '554')];
+    const two = [...out.slice(0, 1), seg('DEN', 'ORD', '2026-12-31T10:40', '2026-12-31T14:00', 140, 'F9', '9'), seg('ORD', 'ATL', '2026-12-31T15:00', '2026-12-31T18:00', 120, 'F9', '10')];
+    expect(ui.flightLegs(trip({ segments: nonstop, ret: null }))).toEqual([
+      { label: 'Going', day: 'Thu, Dec 31', leaves: '8:00am', from: 'SEA', lands: '4:10pm', to: 'ATL', landsDay: '', details: '5h 10m · Nonstop · Delta DL 554' },
+    ]);
+    expect(ui.flightLegs(trip({ segments: two, ret: null }))[0].details).toBe('9h · 2 stops in DEN, ORD · Frontier F9 4184, F9 9, F9 10');
+  });
+
+  it('says when a way is not known yet', () => {
+    expect(ui.flightLegs(trip({ segments: [], returnSegments: null }))).toEqual([
+      { label: 'Going', day: 'Thu, Dec 31', pending: 'Flight times not known yet' },
+      { label: 'Return', day: 'Sun, Jan 3', pending: 'Flights home not looked up yet' },
+    ]);
+  });
+});
+
+describe('flightNumbers', () => {
+  it("names each airline where it changes, and shows an airline it doesn't know by its code", () => {
+    const segs = [
+      seg('GEG', 'SEA', '2026-12-31T06:00', '2026-12-31T07:00', 60, 'QX', '2101'),
+      seg('SEA', 'ORD', '2026-12-31T08:00', '2026-12-31T14:00', 240, 'AS', '22'),
+      seg('ORD', 'ATL', '2026-12-31T15:00', '2026-12-31T18:00', 120, 'AS', '23'),
+      seg('ATL', 'SAV', '2026-12-31T19:00', '2026-12-31T20:00', 60, 'ZZ', '9'),
+    ];
+    expect(ui.flightNumbers(segs)).toBe('Horizon QX 2101, Alaska AS 22, AS 23, ZZ 9');
   });
 });
 
